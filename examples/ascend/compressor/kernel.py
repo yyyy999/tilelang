@@ -10,6 +10,7 @@ import tilelang.ascend.language as T
 from tilelang.layout import make_ascend_l0c_layout, make_ascend_major_k_layout
 
 NUM_CORES = 32
+DENSE_META_GROUP_TILE = 32
 
 
 def select_d_tile(window, cmp_ratio, coff, head_dim):
@@ -24,6 +25,36 @@ def select_d_tile(window, cmp_ratio, coff, head_dim):
             return tile
         tile //= 2
     raise ValueError(f"compression window {window} does not fit in unified buffer")
+
+
+def compressor_fill_dense_meta(num_groups):
+    """Fill routing metadata for one full sequence with ratio 4 and coff 2."""
+    rows = DENSE_META_GROUP_TILE
+    if num_groups < rows or num_groups % rows:
+        raise ValueError(f"dense metadata requires a positive multiple of {rows} groups")
+    tiles = num_groups // rows
+    blocks = min(tiles, NUM_CORES)
+    steps = (tiles + blocks - 1) // blocks
+
+    @T.prim_func
+    def main(meta: T.Tensor((num_groups, 5), "int32")):
+        with T.Kernel(blocks) as bx:
+            meta_ub = T.alloc_shared((rows, 5), "int32")
+            for step in T.serial(steps):
+                tile = step * blocks + bx
+                if tile < tiles:
+                    begin = tile * rows
+                    with T.SimtVF(threads=rows):
+                        for row in T.Parallel(rows):
+                            group = begin + row
+                            meta_ub[row, 0] = group * 4
+                            meta_ub[row, 1] = T.Select(group == 0, -1, group * 4 - 4)
+                            meta_ub[row, 2] = 0
+                            meta_ub[row, 3] = 1
+                            meta_ub[row, 4] = T.Cast("int32", group == num_groups - 1)
+                    T.copy(meta_ub, meta[begin : begin + rows, 0:5])
+
+    return main
 
 
 def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype):

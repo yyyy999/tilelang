@@ -13,7 +13,15 @@ import argparse
 import torch
 import tilelang
 
-from kernel import compressor_dw, compressor_dx, compressor_joint_cube, compressor_reduce_ape, compressor_scatter
+from kernel import (
+    DENSE_META_GROUP_TILE,
+    compressor_dw,
+    compressor_dx,
+    compressor_fill_dense_meta,
+    compressor_joint_cube,
+    compressor_reduce_ape,
+    compressor_scatter,
+)
 from reference import backward_rounded, compress_forward, normalize_layout
 from tilelang.profiler import do_bench
 
@@ -122,7 +130,21 @@ def compressor_bwd(
     dtype = _dtype_name(x.dtype)
     if wkv.dtype != x.dtype or wgate.dtype != x.dtype or d_cmp.dtype != x.dtype:
         raise ValueError("x, wkv, wgate and d_cmp must use the same dtype")
-    flat, cu, used, starts = normalize_layout(x, seqused, start_pos, cu_seqlens)
+    use_dense_meta = (
+        coff == 2
+        and cmp_ratio == 4
+        and x.ndim == 3
+        and x.shape[0] == 1
+        and x.shape[1] > 0
+        and x.shape[1] % (DENSE_META_GROUP_TILE * cmp_ratio) == 0
+        and seqused is None
+        and start_pos is None
+        and cu_seqlens is None
+    )
+    if use_dense_meta:
+        flat = x[0]
+    else:
+        flat, cu, used, starts = normalize_layout(x, seqused, start_pos, cu_seqlens)
     flat = flat.contiguous()
     tokens, hidden = flat.shape
     compress_dim = wkv.shape[0]
@@ -135,12 +157,13 @@ def compressor_bwd(
         raise ValueError(f"H must be a positive multiple of 256, got {hidden}")
     if wkv.shape != (compress_dim, hidden) or wgate.shape != (compress_dim, hidden):
         raise ValueError("wkv and wgate must both be [coff * D, H]")
-    lengths = _segment_lengths(flat, cu)
-    for length, n_used in zip(lengths, used, strict=True):
-        if length <= 0 or length % cmp_ratio != 0 or n_used % cmp_ratio != 0 or n_used < 0 or n_used > length:
-            raise ValueError("each segment length and seqused must be a positive multiple of cmp_ratio and within the segment")
-    if any(start < 0 for start in starts):
-        raise ValueError("start_pos must be non-negative")
+    if not use_dense_meta:
+        lengths = _segment_lengths(flat, cu)
+        for length, n_used in zip(lengths, used, strict=True):
+            if length <= 0 or length % cmp_ratio != 0 or n_used % cmp_ratio != 0 or n_used < 0 or n_used > length:
+                raise ValueError("each segment length and seqused must be a positive multiple of cmp_ratio and within the segment")
+        if any(start < 0 for start in starts):
+            raise ValueError("start_pos must be non-negative")
     groups = tokens // cmp_ratio
     window = coff * cmp_ratio
     if d_cmp.shape != (groups, head_dim):
@@ -157,7 +180,12 @@ def compressor_bwd(
     d_cmp = d_cmp.contiguous()
     softmax = softmax.contiguous()
     kv = kv.contiguous()
-    meta = build_meta(lengths, used, starts, cmp_ratio, coff, device)
+    if use_dense_meta:
+        meta = torch.empty((groups, 5), dtype=torch.int32, device=device)
+        fill_meta = _compile("fill_dense_meta", (groups,), lambda: compressor_fill_dense_meta(groups), [])
+        fill_meta(meta)
+    else:
+        meta = build_meta(lengths, used, starts, cmp_ratio, coff, device)
 
     scatter = _compile(
         "scatter",
