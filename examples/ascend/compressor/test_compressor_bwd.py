@@ -91,3 +91,12 @@ def test_compressor_bwd_reuses_l0c_across_tiles():
 
     # dX has 64 output tiles on 32 blocks, so each block reuses its L0C.
     run_correctness(seq=2048, hidden=2048, head_dim=512)
+
+
+@tilelang.testing.requires_ascend
+def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
+    from example_compressor_bwd import run_correctness
+
+    # Four dW tiles and two dX tiles on three blocks. One block skips dX,
+    # and the other two reuse the same physical storage across phases.
+    run_correctness(seq=512, hidden=256, head_dim=512, coff=1, cube_blocks=3, joint_cube=True)

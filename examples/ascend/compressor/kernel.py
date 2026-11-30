@@ -7,6 +7,7 @@ reduced in a fixed core order, so the launch is deterministic.
 """
 
 import tilelang.ascend.language as T
+from tilelang.layout import make_ascend_l0c_layout, make_ascend_major_k_layout
 
 NUM_CORES = 32
 
@@ -191,6 +192,53 @@ def _swizzle(m_tiles, n_tiles):
     return aswt_swizzle
 
 
+def _dx_tile(tokens, hidden, compress_dim, tile_k):
+    tile_m = tile_n = 256
+    k_tiles = compress_dim // tile_k
+    stages = 2 if k_tiles >= 2 else 0
+    aswt_swizzle = _swizzle(tokens // tile_m, hidden // tile_n)
+    uf_mid = 2
+    uf_last = 3
+
+    @T.macro
+    def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx):
+        m_tile, n_tile = aswt_swizzle(tile_idx)
+        for kt in T.Pipelined(k_tiles, num_stages=stages):
+            T.copy(
+                d_kv[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
+                a_l1,
+            )
+            # W is stored [K, N]. dn2nz makes the [N, K] operand GEMM expects.
+            T.copy(
+                wkv[kt * tile_k : (kt + 1) * tile_k, n_tile * tile_n : (n_tile + 1) * tile_n],
+                b_l1,
+                transpose=True,
+            )
+            # Wait for the previous tile's Fixpipe before reusing res.
+            T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=kt == 0, unit_flag_ctrl=uf_mid)
+        for kt in T.Pipelined(k_tiles, num_stages=stages):
+            T.copy(
+                d_score[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
+                a_l1,
+            )
+            T.copy(
+                wgate[kt * tile_k : (kt + 1) * tile_k, n_tile * tile_n : (n_tile + 1) * tile_n],
+                b_l1,
+                transpose=True,
+            )
+            T.gemm(
+                a_l1,
+                b_l1,
+                res,
+                transpose_B=True,
+                clear_accum=False,
+                unit_flag_ctrl=T.Select(kt == k_tiles - 1, uf_last, uf_mid),
+            )
+        T.copy(res, d_x[m_tile * tile_m, n_tile * tile_n], unit_flag_ctrl=uf_last)
+
+    return tile
+
+
 def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
     """``dX = dKv @ Wkv + dScore @ Wgate`` with one fp32 accumulator."""
     tile_m = 256
@@ -198,14 +246,8 @@ def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
     tile_k = 256 if compress_dim % 256 == 0 else 128
     if tokens % tile_m or hidden % tile_n or compress_dim % tile_k:
         raise ValueError(f"dX tile ({tile_m}, {tile_n}, {tile_k}) does not divide {(tokens, hidden, compress_dim)}")
-    m_tiles = tokens // tile_m
-    n_tiles = hidden // tile_n
-    k_tiles = compress_dim // tile_k
-    out_tiles = m_tiles * n_tiles
-    stages = 2 if k_tiles >= 2 else 0
-    aswt_swizzle = _swizzle(m_tiles, n_tiles)
-    uf_mid = 2
-    uf_last = 3
+    out_tiles = (tokens // tile_m) * (hidden // tile_n)
+    tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
 
     @T.prim_func
     def main(
@@ -220,41 +262,50 @@ def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
             b_l1 = T.alloc_l1((tile_n, tile_k), dtype)
             res = T.alloc_l0c((tile_m, tile_n), "float32")
             for tile_idx in T.Persistent([out_tiles], cube_blocks, bx):
-                m_tile, n_tile = aswt_swizzle(tile_idx)
-                for kt in T.Pipelined(k_tiles, num_stages=stages):
-                    T.copy(
-                        d_kv[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
-                        a_l1,
-                    )
-                    # W is stored [K, N]. dn2nz makes the [N, K] operand GEMM expects.
-                    T.copy(
-                        wkv[kt * tile_k : (kt + 1) * tile_k, n_tile * tile_n : (n_tile + 1) * tile_n],
-                        b_l1,
-                        transpose=True,
-                    )
-                    # Wait for the previous tile's Fixpipe before reusing res.
-                    T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=kt == 0, unit_flag_ctrl=uf_mid)
-                for kt in T.Pipelined(k_tiles, num_stages=stages):
-                    T.copy(
-                        d_score[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
-                        a_l1,
-                    )
-                    T.copy(
-                        wgate[kt * tile_k : (kt + 1) * tile_k, n_tile * tile_n : (n_tile + 1) * tile_n],
-                        b_l1,
-                        transpose=True,
-                    )
-                    T.gemm(
-                        a_l1,
-                        b_l1,
-                        res,
-                        transpose_B=True,
-                        clear_accum=False,
-                        unit_flag_ctrl=T.Select(kt == k_tiles - 1, uf_last, uf_mid),
-                    )
-                T.copy(res, d_x[m_tile * tile_m, n_tile * tile_n], unit_flag_ctrl=uf_last)
+                tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx)
 
     return main
+
+
+def _dw_tile(tokens, hidden, compress_dim):
+    tile_m, tile_n, tile_k = 128, 256, 256
+    k_tiles = tokens // tile_k
+    stages = 2 if k_tiles >= 2 else 0
+    aswt_swizzle = _swizzle(compress_dim // tile_m, hidden // tile_n)
+    uf_mid = 2
+    uf_last = 3
+
+    @T.macro
+    def tile(d_kv, d_score, x, d_wkv, d_wgate, kv_l1, score_l1, x_l1, res_kv, res_score, tile_idx):
+        m_tile, n_tile = aswt_swizzle(tile_idx)
+        m0 = m_tile * tile_m
+        n0 = n_tile * tile_n
+        for kt in T.Pipelined(k_tiles, num_stages=stages):
+            k0 = kt * tile_k
+            T.copy(d_kv[k0 : k0 + tile_k, m0 : m0 + tile_m], kv_l1, transpose=True)
+            T.copy(d_score[k0 : k0 + tile_k, m0 : m0 + tile_m], score_l1, transpose=True)
+            T.copy(x[k0 : k0 + tile_k, n0 : n0 + tile_n], x_l1, transpose=True)
+            unit_flag = T.Select(kt == k_tiles - 1, uf_last, uf_mid)
+            T.gemm(
+                kv_l1,
+                x_l1,
+                res_kv,
+                transpose_B=True,
+                clear_accum=kt == 0,
+                unit_flag_ctrl=unit_flag,
+            )
+            T.gemm(
+                score_l1,
+                x_l1,
+                res_score,
+                transpose_B=True,
+                clear_accum=kt == 0,
+                unit_flag_ctrl=unit_flag,
+            )
+        T.copy(res_kv, d_wkv[m0 : m0 + tile_m, n0 : n0 + tile_n], unit_flag_ctrl=uf_last)
+        T.copy(res_score, d_wgate[m0 : m0 + tile_m, n0 : n0 + tile_n], unit_flag_ctrl=uf_last)
+
+    return tile
 
 
 def compressor_dw(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
@@ -264,14 +315,8 @@ def compressor_dw(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
     tile_k = 256
     if tokens % tile_k or hidden % tile_n or compress_dim % tile_m:
         raise ValueError(f"dW tile ({tile_m}, {tile_n}, {tile_k}) does not divide {(compress_dim, hidden, tokens)}")
-    m_tiles = compress_dim // tile_m
-    n_tiles = hidden // tile_n
-    k_tiles = tokens // tile_k
-    out_tiles = m_tiles * n_tiles
-    stages = 2 if k_tiles >= 2 else 0
-    aswt_swizzle = _swizzle(m_tiles, n_tiles)
-    uf_mid = 2
-    uf_last = 3
+    out_tiles = (compress_dim // tile_m) * (hidden // tile_n)
+    tile = _dw_tile(tokens, hidden, compress_dim)
 
     @T.prim_func
     def main(
@@ -288,32 +333,68 @@ def compressor_dw(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
             res_kv = T.alloc_l0c((tile_m, tile_n), "float32")
             res_score = T.alloc_l0c((tile_m, tile_n), "float32")
             for tile_idx in T.Persistent([out_tiles], cube_blocks, bx):
-                m_tile, n_tile = aswt_swizzle(tile_idx)
-                m0 = m_tile * tile_m
-                n0 = n_tile * tile_n
-                for kt in T.Pipelined(k_tiles, num_stages=stages):
-                    k0 = kt * tile_k
-                    T.copy(d_kv[k0 : k0 + tile_k, m0 : m0 + tile_m], kv_l1, transpose=True)
-                    T.copy(d_score[k0 : k0 + tile_k, m0 : m0 + tile_m], score_l1, transpose=True)
-                    T.copy(x[k0 : k0 + tile_k, n0 : n0 + tile_n], x_l1, transpose=True)
-                    unit_flag = T.Select(kt == k_tiles - 1, uf_last, uf_mid)
-                    T.gemm(
-                        kv_l1,
-                        x_l1,
-                        res_kv,
-                        transpose_B=True,
-                        clear_accum=kt == 0,
-                        unit_flag_ctrl=unit_flag,
-                    )
-                    T.gemm(
-                        score_l1,
-                        x_l1,
-                        res_score,
-                        transpose_B=True,
-                        clear_accum=kt == 0,
-                        unit_flag_ctrl=unit_flag,
-                    )
-                T.copy(res_kv, d_wkv[m0 : m0 + tile_m, n0 : n0 + tile_n], unit_flag_ctrl=uf_last)
-                T.copy(res_score, d_wgate[m0 : m0 + tile_m, n0 : n0 + tile_n], unit_flag_ctrl=uf_last)
+                tile(d_kv, d_score, x, d_wkv, d_wgate, kv_l1, score_l1, x_l1, res_kv, res_score, tile_idx)
+
+    return main
+
+
+def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
+    """Compute dX and both dW outputs with a joint per-core tile assignment."""
+    if any(size < 256 or size % 256 for size in (tokens, hidden, compress_dim)):
+        raise ValueError("joint Cube work requires T, H, and compress_dim to be positive multiples of 256")
+    if cube_blocks <= 0:
+        raise ValueError("cube_blocks must be positive")
+    dw_tile = _dw_tile(tokens, hidden, compress_dim)
+    dx_tile = _dx_tile(tokens, hidden, compress_dim, 256)
+    dx_count = (tokens // 256) * (hidden // 256)
+    dw_count = (compress_dim // 128) * (hidden // 256)
+    heavy_blocks = dw_count % cube_blocks
+    light_blocks = cube_blocks - heavy_blocks
+    # Round the dW-to-dX tile FLOP ratio T/(2*C) to a whole dX tile.
+    # Assign dX tiles to light blocks first to compensate for the dW tail.
+    dw_tile_cost = (tokens + compress_dim) // (2 * compress_dim)
+    light_extra = min(dx_count, dw_tile_cost * light_blocks) if heavy_blocks else 0
+    light_base, light_tail = divmod(light_extra, light_blocks)
+    common_base, common_tail = divmod(dx_count - light_extra, cube_blocks)
+
+    @T.prim_func
+    def main(
+        d_kv: T.Tensor((tokens, compress_dim), dtype),
+        d_score: T.Tensor((tokens, compress_dim), dtype),
+        wkv: T.Tensor((compress_dim, hidden), dtype),
+        wgate: T.Tensor((compress_dim, hidden), dtype),
+        x: T.Tensor((tokens, hidden), dtype),
+        d_x: T.Tensor((tokens, hidden), dtype),
+        d_wkv: T.Tensor((compress_dim, hidden), dtype),
+        d_wgate: T.Tensor((compress_dim, hidden), dtype),
+    ):
+        with T.Kernel(cube_blocks) as bx:
+            lhs = T.alloc_l1((2, 128, 256), dtype)
+            rhs = T.alloc_l1((256, 256), dtype)
+            accum = T.alloc_l0c((2, 128, 256), "float32")
+            # dX overwrites the full bank using a 256-row layout. After the
+            # phase barrier, dW overwrites the same bank as two 128-row tiles.
+            lhs_wide = T.reshape(lhs, (256, 256))
+            accum_wide = T.reshape(accum, (256, 256))
+            T.annotate_layout(
+                {
+                    lhs: make_ascend_major_k_layout(lhs),
+                    lhs_wide: make_ascend_major_k_layout(lhs_wide),
+                    accum_wide: make_ascend_l0c_layout(accum_wide),
+                }
+            )
+
+            light_before = T.max(bx - heavy_blocks, 0)
+            light_through = T.max(bx + 1 - heavy_blocks, 0)
+            dx_first = bx * common_base + T.min(bx, common_tail) + light_before * light_base + T.min(light_before, light_tail)
+            dx_end = (bx + 1) * common_base + T.min(bx + 1, common_tail) + light_through * light_base + T.min(light_through, light_tail)
+            for dx_idx in T.serial(dx_first, dx_end):
+                dx_tile(d_kv, d_score, wkv, wgate, d_x, lhs_wide, rhs, accum_wide, dx_idx)
+
+            # No cross-core synchronization: each block finishes its own
+            # Fixpipe and MTE operations before the second phase reuses storage.
+            T.ascend_pipe_barrier("PIPE_ALL")
+            for dw_idx in T.Persistent([dw_count], cube_blocks, bx):
+                dw_tile(d_kv, d_score, x, d_wkv, d_wgate, lhs[0, :, :], lhs[1, :, :], rhs, accum[0, :, :], accum[1, :, :], dw_idx)
 
     return main

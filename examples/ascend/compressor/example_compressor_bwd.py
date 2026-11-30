@@ -13,7 +13,7 @@ import argparse
 import torch
 import tilelang
 
-from kernel import compressor_dw, compressor_dx, compressor_reduce_ape, compressor_scatter
+from kernel import compressor_dw, compressor_dx, compressor_joint_cube, compressor_reduce_ape, compressor_scatter
 from reference import backward_rounded, compress_forward, normalize_layout
 from tilelang.profiler import do_bench
 
@@ -89,7 +89,20 @@ def _resolve_cube_blocks(device, cube_blocks):
 
 
 def compressor_bwd(
-    x, wkv, wgate, d_cmp, softmax, kv, *, cmp_ratio, coff=1, seqused=None, start_pos=None, cu_seqlens=None, cube_blocks=None
+    x,
+    wkv,
+    wgate,
+    d_cmp,
+    softmax,
+    kv,
+    *,
+    cmp_ratio,
+    coff=1,
+    seqused=None,
+    start_pos=None,
+    cu_seqlens=None,
+    cube_blocks=None,
+    joint_cube=False,
 ):
     """Compute ``d_x``, ``d_wkv``, ``d_wgate`` and ``d_ape``.
 
@@ -99,6 +112,8 @@ def compressor_bwd(
     ``H`` must be a multiple of 256. ``D`` is 128 or 512. Every segment length
     and ``seqused`` entry must be a multiple of ``cmp_ratio``.
     ``cube_blocks`` defaults to the number of AICs on the input device.
+    ``joint_cube`` enables experimental dX/dW co-scheduling for projection
+    widths divisible by 256.
     """
     if coff not in (1, 2):
         raise ValueError(f"coff must be 1 or 2, got {coff}")
@@ -114,6 +129,8 @@ def compressor_bwd(
     head_dim = compress_dim // coff
     if head_dim not in (128, 512) or compress_dim != coff * head_dim:
         raise ValueError("D must be 128 or 512 and wkv/wgate must be [coff * D, H]")
+    if joint_cube and compress_dim % 256:
+        raise ValueError("joint Cube work requires compress_dim divisible by 256")
     if hidden % 256 != 0 or hidden < 256:
         raise ValueError(f"H must be a positive multiple of 256, got {hidden}")
     if wkv.shape != (compress_dim, hidden) or wgate.shape != (compress_dim, hidden):
@@ -162,20 +179,16 @@ def compressor_bwd(
     d_kv = _pad_rows(d_new_kv, pad)
     d_score = _pad_rows(d_new_score, pad)
     x_pad = _pad_rows(flat, pad)
-    dx = _compile(
-        "dx",
-        (gemm_tokens, hidden, compress_dim, dtype, cube_blocks),
-        lambda: compressor_dx(gemm_tokens, hidden, compress_dim, dtype, cube_blocks),
-        -1,
-    )
-    dw = _compile(
-        "dw",
-        (gemm_tokens, hidden, compress_dim, dtype, cube_blocks),
-        lambda: compressor_dw(gemm_tokens, hidden, compress_dim, dtype, cube_blocks),
-        [3, 4],
-    )
-    d_x = dx(d_kv, d_score, wkv, wgate)[:tokens]
-    d_wkv, d_wgate = dw(d_kv, d_score, x_pad)
+    gemm_key = (gemm_tokens, hidden, compress_dim, dtype, cube_blocks)
+    if joint_cube:
+        joint = _compile("joint_cube", gemm_key, lambda: compressor_joint_cube(*gemm_key), [5, 6, 7])
+        d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, x_pad)
+    else:
+        dx = _compile("dx", gemm_key, lambda: compressor_dx(*gemm_key), -1)
+        dw = _compile("dw", gemm_key, lambda: compressor_dw(*gemm_key), [3, 4])
+        d_x = dx(d_kv, d_score, wkv, wgate)
+        d_wkv, d_wgate = dw(d_kv, d_score, x_pad)
+    d_x = d_x[:tokens]
     if x.ndim == 3:
         d_x = d_x.view(x.shape)
     return d_x, d_wkv, d_wgate, d_ape
@@ -205,6 +218,7 @@ def run_correctness(
     packed=False,
     *,
     cube_blocks=None,
+    joint_cube=False,
 ):
     x, wkv, wgate, ape = _make_inputs(batch, seq, hidden, head_dim, cmp_ratio, coff, dtype)
     cu = None
@@ -237,6 +251,7 @@ def run_correctness(
         start_pos=None if start_pos is None else torch.tensor(start_pos, dtype=torch.int32, device="npu"),
         cu_seqlens=None if cu is None else cu.npu(),
         cube_blocks=cube_blocks,
+        joint_cube=joint_cube,
     )
     names = ("d_x", "d_wkv", "d_wgate", "d_ape")
     for name, got, ref in zip(names, actual, expected, strict=True):
@@ -255,13 +270,14 @@ def run_correctness(
         start_pos=None if start_pos is None else torch.tensor(start_pos, dtype=torch.int32, device="npu"),
         cu_seqlens=None if cu is None else cu.npu(),
         cube_blocks=cube_blocks,
+        joint_cube=joint_cube,
     )
     for name, first, second in zip(names, actual, replay, strict=True):
         torch.testing.assert_close(first, second, rtol=0, atol=0)
     print(f"compressor_bwd ({dtype}, coff={coff}, ratio={cmp_ratio}, D={head_dim}, S={seq}): correctness passed")
 
 
-def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=4, coff=2, *, cube_blocks=None):
+def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=4, coff=2, *, cube_blocks=None, joint_cube=False):
     dtype = torch.bfloat16
     x, wkv, wgate, _ape = _make_inputs(batch, seq, hidden, head_dim, cmp_ratio, coff, dtype, device="npu")
     cube_blocks = _resolve_cube_blocks(x.device, cube_blocks)
@@ -270,8 +286,11 @@ def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=
     softmax = torch.softmax(torch.randn(groups, window, head_dim, device="npu"), dim=1)
     kv = torch.randn(groups, window, head_dim, device="npu")
     d_cmp = torch.randn(groups, head_dim, device="npu", dtype=dtype)
+
     def launch():
-        return compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks)
+        return compressor_bwd(
+            x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks, joint_cube=joint_cube
+        )
 
     # Compile and complete the first launch before entering the benchmark.
     launch()
@@ -282,7 +301,8 @@ def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=
     flops = 8.0 * tokens * compress_dim * hidden
     tflops = flops / (latency * 1e9)
     print(
-        f"compressor_bwd (T={tokens}, H={hidden}, D={head_dim}, coff={coff}, ratio={cmp_ratio}, cube_blocks={cube_blocks}): "
+        f"compressor_bwd (T={tokens}, H={hidden}, D={head_dim}, coff={coff}, ratio={cmp_ratio}, "
+        f"cube_blocks={cube_blocks}, joint_cube={joint_cube}): "
         f"{latency * 1000:.2f} us | {tflops:.1f} TFLOPS"
     )
     return latency
@@ -292,9 +312,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", action=argparse.BooleanOptionalAction, default=True, help="benchmark after correctness checks")
     parser.add_argument("--cube-blocks", type=int, help="override the detected AIC count for comparison runs")
+    parser.add_argument("--joint-cube", action="store_true", help="enable experimental joint dX and dW scheduling")
     args = parser.parse_args()
-    run_correctness(cube_blocks=args.cube_blocks)
-    run_correctness(seq=256, head_dim=512, coff=1, cmp_ratio=128, cube_blocks=args.cube_blocks)
-    run_correctness(batch=2, seq=128, dtype=torch.float16, seqused=[64, 128], start_pos=[1, 0], packed=True, cube_blocks=args.cube_blocks)
+    cube_options = {"cube_blocks": args.cube_blocks, "joint_cube": args.joint_cube}
+    run_correctness(**cube_options)
+    run_correctness(seq=256, head_dim=512, coff=1, cmp_ratio=128, **cube_options)
+    run_correctness(batch=2, seq=128, dtype=torch.float16, seqused=[64, 128], start_pos=[1, 0], packed=True, **cube_options)
     if args.bench:
-        run_regression_perf(cube_blocks=args.cube_blocks)
+        run_regression_perf(**cube_options)
