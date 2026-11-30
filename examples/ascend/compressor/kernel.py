@@ -267,8 +267,8 @@ def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
     return main
 
 
-def _dw_tile(tokens, hidden, compress_dim):
-    tile_m, tile_n, tile_k = 128, 256, 256
+def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
+    tile_m, tile_n = 128, 256
     k_tiles = tokens // tile_k
     stages = 2 if k_tiles >= 2 else 0
     aswt_swizzle = _swizzle(compress_dim // tile_m, hidden // tile_n)
@@ -344,8 +344,10 @@ def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_C
         raise ValueError("joint Cube work requires T, H, and compress_dim to be positive multiples of 256")
     if cube_blocks <= 0:
         raise ValueError("cube_blocks must be positive")
-    dw_tile = _dw_tile(tokens, hidden, compress_dim)
-    dx_tile = _dx_tile(tokens, hidden, compress_dim, 256)
+    # A smaller L1 slice reduces fill time while retaining both K=64 L0 slots.
+    tile_k = 128
+    dw_tile = _dw_tile(tokens, hidden, compress_dim, tile_k)
+    dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
     dx_count = (tokens // 256) * (hidden // 256)
     dw_count = (compress_dim // 128) * (hidden // 256)
     heavy_blocks = dw_count % cube_blocks
@@ -369,12 +371,12 @@ def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_C
         d_wgate: T.Tensor((compress_dim, hidden), dtype),
     ):
         with T.Kernel(cube_blocks) as bx:
-            lhs = T.alloc_l1((2, 128, 256), dtype)
-            rhs = T.alloc_l1((256, 256), dtype)
+            lhs = T.alloc_l1((2, 128, tile_k), dtype)
+            rhs = T.alloc_l1((256, tile_k), dtype)
             accum = T.alloc_l0c((2, 128, 256), "float32")
             # dX overwrites the full bank using a 256-row layout. After the
             # phase barrier, dW overwrites the same bank as two 128-row tiles.
-            lhs_wide = T.reshape(lhs, (256, 256))
+            lhs_wide = T.reshape(lhs, (256, tile_k))
             accum_wide = T.reshape(accum, (256, 256))
             T.annotate_layout(
                 {
