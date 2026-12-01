@@ -15,8 +15,10 @@ def bench_with_msprof(
     cache: torch.Tensor,
     n_repeat: int,
     detailed: bool = False,
+    *,
+    flush_l2: bool = True,
 ) -> float:
-    """Benchmark using torch_npu msprof timing."""
+    """Benchmark using torch_npu msprof timing with optional L2 flushing."""
     import shutil
     import signal
     import struct
@@ -259,7 +261,8 @@ def bench_with_msprof(
             ),
         ) as prof:
             for _ in range(n_repeat):
-                _flush_cache(cache)
+                if flush_l2:
+                    _flush_cache(cache)
                 fn()
             torch.npu.synchronize()
             prof.step()

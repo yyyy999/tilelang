@@ -91,3 +91,14 @@ that case or `--start-at` to resume the suite in a new CSV.
 python "$bench" --suite all --start-at pro-c4a-packed-n4096-t131072 --cube-blocks 28 \
   --joint-cube --backend both --output compressor_bwd_remaining.csv
 ```
+
+If the driver reports an error from `aclrtDeviceL2CacheFlush`, the wall backend
+can run the case without that call. Use `--no-l2-flush` to also collect msprof
+device timings without flushing L2. The CSV column `msprof_l2_flush` records
+the selected cache protocol. Compare device timings using the same setting.
+
+```bash
+python "$bench" --case pro-c4a-dense-t32768 --cube-blocks 28 --joint-cube --backend wall
+python "$bench" --suite all --start-at pro-c4a-dense-t32768 --cube-blocks 28 \
+  --joint-cube --backend both --no-l2-flush --output compressor_bwd_no_l2_flush.csv
+```

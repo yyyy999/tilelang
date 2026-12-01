@@ -113,7 +113,17 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     timings = {"msprof_us": None, "wall_us": None}
     backends = ("msprof", "wall") if args.backend == "both" else (args.backend,)
     for backend in backends:
-        timing = do_bench(launch, backend=backend, _n_warmup=warmup, _n_repeat=repeat, device=x.device)
+        if backend == "msprof" and args.no_l2_flush:
+            from tilelang.profiler.msprof import bench_with_msprof
+
+            # The device-time estimate in do_bench also flushes L2. These cases
+            # already have explicit warmup and repeat counts.
+            for _ in range(warmup):
+                launch()
+            cache = torch.empty(0, device=x.device, dtype=torch.int32)
+            timing = bench_with_msprof(launch, cache, repeat, flush_l2=False)
+        else:
+            timing = do_bench(launch, backend=backend, _n_warmup=warmup, _n_repeat=repeat, device=x.device)
         timings[f"{backend}_us"] = timing * 1000
     msprof_us = timings["msprof_us"]
     flops = 8 * case.tokens * case.coff * case.head_dim * case.hidden
@@ -124,6 +134,7 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
         "warmup": warmup,
         "repeat": repeat,
         **timings,
+        "msprof_l2_flush": not args.no_l2_flush if msprof_us is not None else None,
         "tflops": flops / (msprof_us * 1e6) if msprof_us else None,
     }
 
@@ -145,6 +156,7 @@ def main():
     parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
     parser.add_argument("--joint-cube", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--backend", choices=("msprof", "wall", "both"), default="msprof")
+    parser.add_argument("--no-l2-flush", action="store_true", help="collect msprof timings without calling the NPU L2 flush API")
     parser.add_argument("--warmup", type=positive_int, help="override warmups per case")
     parser.add_argument("--repeat", type=positive_int, help="override timed iterations per case")
     parser.add_argument("--output", type=Path, help="write each completed result to a new CSV file")
