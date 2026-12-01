@@ -1,0 +1,198 @@
+"""Run the shape and layout performance matrix for Ascend compressor backward."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from contextlib import nullcontext
+from dataclasses import dataclass
+from itertools import accumulate
+from pathlib import Path
+
+SUITES = ("core", "length", "layout", "stress")
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    suite: str
+    hidden: int
+    head_dim: int
+    coff: int
+    ratio: int
+    lengths: tuple[int, ...]
+    packed: bool = False
+
+    @property
+    def tokens(self) -> int:
+        return sum(self.lengths)
+
+
+def build_cases() -> list[Case]:
+    cases = []
+    for model, hidden in (("flash", 4096), ("pro", 7168)):
+        for mode, coff, ratio, head_dim in (("c128a", 1, 128, 512), ("c4a", 2, 4, 512), ("c4li", 2, 4, 128)):
+            max_n = 4096 if ratio == 4 else 1024
+            shapes = [
+                ("core", "dense-t8192", (8192,), False),
+                ("length", f"dense-t{ratio}", (ratio,), False),
+                ("length", "dense-t384", (384,), False),
+                ("length", "dense-t32768", (32768,), False),
+                ("layout", "packed-n1", (8192,), True),
+                ("layout", "packed-n4-equal", (2048,) * 4, True),
+                ("layout", "packed-n4-ragged", (128, 512, 2048, 5504), True),
+                ("layout", "packed-n32", (256,) * 32, True),
+                ("stress", "dense-t131072", (131072,), False),
+                ("stress", f"packed-n{max_n}-t131072", (131072 // max_n,) * max_n, True),
+            ]
+            if ratio == 4:
+                shapes.append(("layout", "dense-t8196", (8196,), False))
+            for suite, suffix, lengths, packed in shapes:
+                cases.append(Case(f"{model}-{mode}-{suffix}", suite, hidden, head_dim, coff, ratio, lengths, packed))
+    return sorted(cases, key=lambda case: (SUITES.index(case.suite), len(case.lengths) >= 1024))
+
+
+def describe(case: Case) -> dict:
+    n = len(case.lengths)
+    lengths = f"{n}*{case.lengths[0]}" if case.lengths.count(case.lengths[0]) == n else ",".join(map(str, case.lengths))
+    return {
+        "case": case.name,
+        "suite": case.suite,
+        "layout": "packed" if case.packed else "dense",
+        "N": n,
+        "T": case.tokens,
+        "T_cube": ((case.tokens + 255) // 256) * 256,
+        "H": case.hidden,
+        "D": case.head_dim,
+        "coff": case.coff,
+        "ratio": case.ratio,
+        "lengths": lengths,
+    }
+
+
+def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
+    import torch
+    from example_compressor_bwd import _make_inputs, _resolve_cube_blocks, compressor_bwd
+
+    from tilelang.profiler import do_bench
+
+    dtype = torch.bfloat16
+    batch, seq = (1, case.tokens) if case.packed else (len(case.lengths), case.lengths[0])
+    x, wkv, wgate, _ = _make_inputs(batch, seq, case.hidden, case.head_dim, case.ratio, case.coff, dtype, device="npu")
+    cu = None
+    if case.packed:
+        x = x.reshape(case.tokens, case.hidden)
+        cu = torch.tensor(tuple(accumulate(case.lengths, initial=0)), device=x.device, dtype=torch.int32)
+    cube_blocks = _resolve_cube_blocks(x.device, args.cube_blocks)
+    groups = case.tokens // case.ratio
+    window = (groups, case.coff * case.ratio, case.head_dim)
+    softmax = torch.softmax(torch.randn(window, device=x.device, dtype=torch.float32), dim=1)
+    kv = torch.randn(window, device=x.device, dtype=torch.float32)
+    d_cmp = torch.randn(groups, case.head_dim, device=x.device, dtype=dtype)
+
+    def launch():
+        return compressor_bwd(
+            x,
+            wkv,
+            wgate,
+            d_cmp,
+            softmax,
+            kv,
+            cmp_ratio=case.ratio,
+            coff=case.coff,
+            cu_seqlens=cu,
+            cube_blocks=cube_blocks,
+            joint_cube=args.joint_cube,
+        )
+
+    launch()
+    torch.npu.synchronize()
+    high_n = len(case.lengths) >= 1024
+    warmup = args.warmup if args.warmup is not None else (1 if high_n else 10)
+    repeat = args.repeat if args.repeat is not None else (1 if high_n else 20)
+    timings = {"msprof_us": None, "wall_us": None}
+    backends = ("msprof", "wall") if args.backend == "both" else (args.backend,)
+    for backend in backends:
+        timing = do_bench(launch, backend=backend, _n_warmup=warmup, _n_repeat=repeat, device=x.device)
+        timings[f"{backend}_us"] = timing * 1000
+    msprof_us = timings["msprof_us"]
+    flops = 8 * case.tokens * case.coff * case.head_dim * case.hidden
+    return {
+        "dtype": "bfloat16",
+        "cube_blocks": cube_blocks,
+        "joint_cube": args.joint_cube,
+        "warmup": warmup,
+        "repeat": repeat,
+        **timings,
+        "tflops": flops / (msprof_us * 1e6) if msprof_us else None,
+    }
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--suite", choices=("all", *SUITES), default="all")
+    selection.add_argument("--case", action="append", help="select a case by name, repeatable")
+    parser.add_argument("--start-at", help="run the selected suite starting at this case name")
+    parser.add_argument("--list", action="store_true", help="list selected cases without loading the NPU runtime")
+    parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
+    parser.add_argument("--joint-cube", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--backend", choices=("msprof", "wall", "both"), default="msprof")
+    parser.add_argument("--warmup", type=positive_int, help="override warmups per case")
+    parser.add_argument("--repeat", type=positive_int, help="override timed iterations per case")
+    parser.add_argument("--output", type=Path, help="write each completed result to a new CSV file")
+    args = parser.parse_args()
+
+    cases = build_cases()
+    if args.case:
+        by_name = {case.name: case for case in cases}
+        unknown = sorted(set(args.case).difference(by_name))
+        if unknown:
+            parser.error(f"unknown case(s): {', '.join(unknown)}")
+        cases = [by_name[name] for name in args.case]
+    elif args.suite != "all":
+        cases = [case for case in cases if case.suite == args.suite]
+    if args.start_at:
+        names = [case.name for case in cases]
+        if args.start_at not in names:
+            parser.error(f"--start-at case is outside the selection: {args.start_at}")
+        cases = cases[names.index(args.start_at) :]
+
+    if args.list:
+        for case in cases:
+            print(" ".join(f"{key}={value}" for key, value in describe(case).items()))
+        print(f"{len(cases)} case(s)")
+        return
+
+    try:
+        output = args.output.open("x", encoding="utf-8", newline="") if args.output else nullcontext()
+    except OSError as exc:
+        parser.error(str(exc))
+    with output as stream:
+        writer = None
+        for index, case in enumerate(cases, start=1):
+            shape = describe(case)
+            print(f"[{index}/{len(cases)}] {case.name} N={shape['N']} T={shape['T']} H={case.hidden} D={case.head_dim}", flush=True)
+            metrics = benchmark_case(case, args)
+            if stream is not None:
+                row = {**shape, **metrics}
+                if writer is None:
+                    writer = csv.DictWriter(stream, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                stream.flush()
+            print(
+                "  " + " | ".join(f"{key}={metrics[key]:.2f}" for key in ("msprof_us", "wall_us", "tflops") if metrics[key] is not None),
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    main()
