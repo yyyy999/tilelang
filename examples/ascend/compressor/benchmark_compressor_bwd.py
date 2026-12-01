@@ -7,6 +7,7 @@ import csv
 from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import accumulate
+from math import isfinite
 from pathlib import Path
 
 SUITES = ("core", "length", "layout", "stress")
@@ -127,6 +128,10 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
         timings[f"{backend}_us"] = timing * 1000
     msprof_us = timings["msprof_us"]
     flops = 8 * case.tokens * case.coff * case.head_dim * case.hidden
+    tflops = flops / (msprof_us * 1e6) if msprof_us else None
+    peak_tflops = args.peak_tflops
+    if peak_tflops is None and cube_blocks == 28:
+        peak_tflops = 378.0  # Ascend 950 28-AIC BF16 Cube reference peak.
     return {
         "dtype": "bfloat16",
         "cube_blocks": cube_blocks,
@@ -135,7 +140,9 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
         "repeat": repeat,
         **timings,
         "msprof_l2_flush": not args.no_l2_flush if msprof_us is not None else None,
-        "tflops": flops / (msprof_us * 1e6) if msprof_us else None,
+        "tflops": tflops,
+        "peak_tflops": peak_tflops,
+        "mfu_pct": 100 * tflops / peak_tflops if tflops is not None and peak_tflops is not None else None,
     }
 
 
@@ -143,6 +150,13 @@ def positive_int(value: str) -> int:
     number = int(value)
     if number <= 0:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def positive_float(value: str) -> float:
+    number = float(value)
+    if not isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive number")
     return number
 
 
@@ -154,6 +168,7 @@ def main():
     parser.add_argument("--start-at", help="run the selected suite starting at this case name")
     parser.add_argument("--list", action="store_true", help="list selected cases without loading the NPU runtime")
     parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
+    parser.add_argument("--peak-tflops", type=positive_float, help="BF16 Cube peak for MFU (defaults to 378 for 28 AICs)")
     parser.add_argument("--joint-cube", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--backend", choices=("msprof", "wall", "both"), default="msprof")
     parser.add_argument("--no-l2-flush", action="store_true", help="collect msprof timings without calling the NPU L2 flush API")
@@ -200,10 +215,8 @@ def main():
                     writer.writeheader()
                 writer.writerow(row)
                 stream.flush()
-            print(
-                "  " + " | ".join(f"{key}={metrics[key]:.2f}" for key in ("msprof_us", "wall_us", "tflops") if metrics[key] is not None),
-                flush=True,
-            )
+            timing_keys = ("msprof_us", "wall_us", "tflops", "mfu_pct")
+            print("  " + " | ".join(f"{key}={metrics[key]:.2f}" for key in timing_keys if metrics[key] is not None), flush=True)
 
 
 if __name__ == "__main__":

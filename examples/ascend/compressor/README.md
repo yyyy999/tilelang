@@ -83,6 +83,14 @@ iterations. Cases with `N >= 1024` default to one warmup and one measured
 iteration to reduce profiler volume. Both counts can be overridden with
 `--warmup` and `--repeat`.
 
+The CSV records the BF16 Cube peak as `peak_tflops` and reports
+`mfu_pct = 100 * tflops / peak_tflops`. This uses msprof device time and the
+same unpadded FLOP count. A run with 28 Cube blocks defaults to 378 TFLOPS,
+the 28-AIC Ascend 950 BF16 Cube reference. Use `--peak-tflops` to set the peak
+for your hardware and participating AICs. `mfu_pct` is blank for wall-only
+timing or when a peak is unavailable.
+[Ascend 950 NPU architecture white paper, Table 3-1](https://public-download.obs.cn-east-2.myhuaweicloud.com/ascend/%E6%98%87%E8%85%BE950%20NPU%E6%9E%B6%E6%9E%84%E7%99%BD%E7%9A%AE%E4%B9%A6.pdf#page=14)
+
 The CSV is created at a new path and each completed row is flushed. If a case
 fails or a run is interrupted, use its printed name with `--case` to retry
 that case or `--start-at` to resume the suite in a new CSV.
