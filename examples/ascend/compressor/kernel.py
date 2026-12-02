@@ -112,13 +112,14 @@ def compressor_fill_packed_meta(num_ranges, meta_rows, cmp_ratio, coff):
     return main
 
 
-def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, meta_rows=None):
+def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, meta_rows=None, d_cmp_dtype=None):
     """Map one compressed block's gradients onto token rows and an APE partial."""
     if coff not in (1, 2):
         raise ValueError(f"coff must be 1 or 2, got {coff}")
     window = coff * cmp_ratio
     compress_dim = coff * head_dim
     meta_rows = num_groups if meta_rows is None else meta_rows
+    d_cmp_dtype = dtype if d_cmp_dtype is None else d_cmp_dtype
     covered = num_groups * cmp_ratio
     if tokens < covered or meta_rows < num_groups or (tokens > covered and meta_rows == num_groups):
         raise ValueError("token and metadata counts must cover all saved windows")
@@ -130,7 +131,7 @@ def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, 
 
     @T.prim_func
     def main(
-        d_cmp: T.Tensor((num_groups, head_dim), dtype),
+        d_cmp: T.Tensor((num_groups, head_dim), d_cmp_dtype),
         score: T.Tensor((num_groups, window, head_dim), "float32"),
         kv: T.Tensor((num_groups, window, head_dim), "float32"),
         meta: T.Tensor((meta_rows, 5), "int32"),
@@ -144,7 +145,8 @@ def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, 
             dz_ub = T.alloc_shared((window, d_tile), "float32")
             dk_bf = T.alloc_shared((window, d_tile), dtype)
             dz_bf = T.alloc_shared((window, d_tile), dtype)
-            dc_bf = T.alloc_shared((d_tile,), dtype)
+            if d_cmp_dtype != "float32":
+                dc_low = T.alloc_shared((d_tile,), d_cmp_dtype)
             dc_fp = T.alloc_shared((d_tile,), "float32")
             ape_lo = T.alloc_shared((cmp_ratio, d_tile), "float32")
             zero_row = T.alloc_shared((compress_dim,), dtype)
@@ -189,10 +191,13 @@ def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, 
                             cur = meta[group, 0]
                             prev = meta[group, 1]
                             ape_base = meta[group, 2]
-                            T.copy(d_cmp[group, d0 : d0 + d_tile], dc_bf)
-                            with T.SimtVF(threads=threads):
-                                for col in T.Parallel(d_tile):
-                                    dc_fp[col] = T.Cast("float32", dc_bf[col])
+                            if d_cmp_dtype == "float32":
+                                T.copy(d_cmp[group, d0 : d0 + d_tile], dc_fp)
+                            else:
+                                T.copy(d_cmp[group, d0 : d0 + d_tile], dc_low)
+                                with T.SimtVF(threads=threads):
+                                    for col in T.Parallel(d_tile):
+                                        dc_fp[col] = T.Cast("float32", dc_low[col])
                             T.copy(score[group, 0:window, d0 : d0 + d_tile], score_ub)
                             T.copy(kv[group, 0:window, d0 : d0 + d_tile], kv_ub)
                             with T.SimtVF(threads=threads):

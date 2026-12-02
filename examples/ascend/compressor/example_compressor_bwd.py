@@ -45,7 +45,7 @@ def _dtype_name(dtype):
         return "bfloat16"
     if dtype == torch.float16:
         return "float16"
-    raise ValueError("x, wkv, wgate and d_cmp must be bfloat16 or float16")
+    raise ValueError("x, wkv and wgate must be bfloat16 or float16")
 
 
 def build_meta(lengths, used, starts, cmp_ratio, coff, device, *, counts=None):
@@ -150,8 +150,10 @@ def compressor_bwd(
     """Compute ``d_x``, ``d_wkv``, ``d_wgate`` and ``d_ape``.
 
     ``x`` is ``[B, S, H]`` or packed ``[T, H]`` with ``cu_seqlens``. ``wkv`` and
-    ``wgate`` are ``[coff * D, H]``. ``d_cmp`` is ``[groups, D]``, and
-    ``softmax`` / ``kv`` are ``[groups, coff * cmp_ratio, D]`` in segment order.
+    ``wgate`` are ``[coff * D, H]``. ``d_cmp`` is ``[groups, D]`` in FP32 or
+    the same dtype as ``x``. The scatter computes in FP32 and writes projection
+    gradients in the dtype of ``x``. The saved ``softmax`` and ``kv`` are
+    ``[groups, coff * cmp_ratio, D]`` in segment order.
     ``H`` must be a multiple of 256. ``D`` is 128 or 512. Only complete
     windows participate. Without ``out_cu_seqlens``, each segment reserves
     ``length // cmp_ratio`` input rows, including inactive windows past
@@ -166,8 +168,11 @@ def compressor_bwd(
     if cmp_ratio < 2 or cmp_ratio > 128:
         raise ValueError(f"cmp_ratio must be in [2, 128], got {cmp_ratio}")
     dtype = _dtype_name(x.dtype)
-    if wkv.dtype != x.dtype or wgate.dtype != x.dtype or d_cmp.dtype != x.dtype:
-        raise ValueError("x, wkv, wgate and d_cmp must use the same dtype")
+    if wkv.dtype != x.dtype or wgate.dtype != x.dtype:
+        raise ValueError("x, wkv and wgate must use the same dtype")
+    if d_cmp.dtype not in (x.dtype, torch.float32):
+        raise ValueError("d_cmp must be float32 or use the same dtype as x")
+    d_cmp_dtype = "float32" if d_cmp.dtype == torch.float32 else dtype
     use_dense_meta = (
         coff == 2
         and cmp_ratio == 4
@@ -245,8 +250,8 @@ def compressor_bwd(
     meta_rows = meta.shape[0]
     scatter = _compile(
         "scatter",
-        (groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows),
-        lambda: compressor_scatter(groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows=meta_rows),
+        (groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows, d_cmp_dtype),
+        lambda: compressor_scatter(groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows=meta_rows, d_cmp_dtype=d_cmp_dtype),
         [4, 5, 6],
     )
     reduce = _compile(
@@ -303,6 +308,7 @@ def run_correctness(
     *,
     lengths=None,
     compact=False,
+    d_cmp_dtype=None,
     cube_blocks=None,
     joint_cube=False,
 ):
@@ -322,7 +328,7 @@ def run_correctness(
     metadata = dict(seqused=seqused, start_pos=start_pos, cu_seqlens=cu, out_cu_seqlens=out_cu)
     _, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, **metadata)
     groups = softmax.shape[0]
-    d_cmp = torch.randn(groups, head_dim, dtype=dtype)
+    d_cmp = torch.randn(groups, head_dim, dtype=dtype if d_cmp_dtype is None else d_cmp_dtype)
     expected = backward_rounded(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio, coff, **metadata)
     npu_inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
     npu_metadata = {name: torch.as_tensor(value, dtype=torch.int32).npu() for name, value in metadata.items() if value is not None}
@@ -342,7 +348,7 @@ def run_correctness(
     replay = compressor_bwd(*npu_inputs, **options, **npu_metadata)
     for first, second in zip(actual, replay, strict=True):
         torch.testing.assert_close(first, second, rtol=0, atol=0)
-    print(f"compressor_bwd ({dtype}, coff={coff}, ratio={cmp_ratio}, D={head_dim}, S={seq}): correctness passed")
+    print(f"compressor_bwd ({dtype}, d_cmp={d_cmp.dtype}, coff={coff}, ratio={cmp_ratio}, D={head_dim}, S={seq}): correctness passed")
 
 
 def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=4, coff=2, *, cube_blocks=None, joint_cube=False):

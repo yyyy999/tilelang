@@ -126,7 +126,8 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     kv = torch.randn(window, device=x.device, dtype=torch.float32)
     if masked is not None:
         kv.masked_fill_(masked, 0)
-    d_cmp = torch.randn(groups, case.head_dim, device=x.device, dtype=dtype)
+    d_cmp_dtype = torch.float32 if args.d_cmp_dtype == "float32" else dtype
+    d_cmp = torch.randn(groups, case.head_dim, device=x.device, dtype=d_cmp_dtype)
 
     def launch():
         return compressor_bwd(
@@ -174,6 +175,7 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     effective_fraction = groups * case.ratio / case.tokens
     return {
         "dtype": "bfloat16",
+        "d_cmp_dtype": args.d_cmp_dtype,
         "cube_blocks": cube_blocks,
         "joint_cube": args.joint_cube,
         "warmup": warmup,
@@ -210,6 +212,7 @@ def main():
     parser.add_argument("--list", action="store_true", help="list selected cases without loading the NPU runtime")
     parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
     parser.add_argument("--peak-tflops", type=positive_float, help="BF16 Cube peak for MFU (defaults to 378 for 28 AICs)")
+    parser.add_argument("--d-cmp-dtype", choices=("bfloat16", "float32"), default="bfloat16", help="dtype of the upstream gradient")
     parser.add_argument("--joint-cube", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--backend", choices=("msprof", "wall", "both"), default="msprof")
     parser.add_argument("--no-l2-flush", action="store_true", help="collect msprof timings without calling the NPU L2 flush API")

@@ -45,7 +45,9 @@ gradients for all four outputs.
 When `seqused` is present, each sequence uses its first `seqused[i]` tokens.
 With `out_cu_seqlens`, the saved tensors contain only active windows.
 Without it, each sequence retains `length // cmp_ratio` slots, including
-inactive slots. `d_cmp` uses the same BF16 or FP16 dtype as `x`.
+inactive slots. `d_cmp` accepts FP32 or the same BF16/FP16 dtype as `x`.
+Scatter computes the pooling gradients in FP32, then writes the projection
+gradients in the dtype of `x` for the Cube GEMMs. `d_ape` stays FP32.
 
 ```bash
 python examples/ascend/compressor/example_compressor_bwd.py --no-bench
@@ -103,12 +105,16 @@ python "$bench" --case flash-c4a-dense-t8192 --case flash-c4a-varlen-n32-aligned
   --no-l2-flush --output compressor_varlen_quick.csv
 python "$bench" --suite varlen --cube-blocks 28 --joint-cube --backend both \
   --no-l2-flush --output compressor_varlen.csv
+python "$bench" --suite varlen --d-cmp-dtype float32 --cube-blocks 28 \
+  --joint-cube --backend both --no-l2-flush --output compressor_varlen_fp32_dcmp.csv
 ```
 
 `M` is the actual number of compressed windows and `T_effective = M * ratio`
 counts tokens in complete groups. `mfu_pct` retains the original `T`-based
 formula. `effective_mfu_pct` uses `T_effective` in the same formula, so it
 discounts incomplete tails while keeping the measured device time.
+`d_cmp_dtype` records the upstream dtype. The default is BF16. The peak for
+both runs uses BF16 Cube because the projection GEMMs use BF16 inputs.
 
 `msprof_us` is the device-task time used by the original benchmark. `wall_us`
 is synchronized wall time and includes host-side metadata and submission.

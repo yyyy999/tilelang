@@ -89,7 +89,8 @@ def test_reference_ragged_matches_autograd(coff):
     _autograd_case(x, wkv, wgate, ape, 4, coff, cu_seqlens=cu, out_cu_seqlens=out_cu)
 
 
-def test_ragged_zero_windows_and_bad_prefix():
+@pytest.mark.parametrize("d_cmp_dtype", [torch.bfloat16, torch.float32])
+def test_ragged_zero_windows_and_bad_prefix(d_cmp_dtype):
     from example_compressor_bwd import compressor_bwd
 
     x = torch.randn(5, 256, dtype=torch.bfloat16)
@@ -101,7 +102,7 @@ def test_ragged_zero_windows_and_bad_prefix():
     cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, 4, 2, cu_seqlens=cu, out_cu_seqlens=out_cu)
     assert cmp.shape == (0, 128)
     assert softmax.shape == kv.shape == (0, 8, 128)
-    args = (x, wkv, wgate, cmp.to(x.dtype), softmax, kv)
+    args = (x, wkv, wgate, cmp.to(d_cmp_dtype), softmax, kv)
     actual = compressor_bwd(*args, cmp_ratio=4, coff=2, cu_seqlens=cu, out_cu_seqlens=out_cu)
     expected = (torch.zeros_like(x), torch.zeros_like(wkv), torch.zeros_like(wgate), torch.zeros_like(ape))
     for got, want in zip(actual, expected, strict=True):
@@ -152,6 +153,36 @@ def test_compressor_bwd_ragged():
     run_correctness(lengths=[127, 130], head_dim=512, coff=1, cmp_ratio=128, compact=True)
     run_correctness(seq=255)
     run_correctness(lengths=[2, 3], compact=True)
+
+
+@tilelang.testing.requires_ascend
+def test_compressor_bwd_fp32_d_cmp():
+    from example_compressor_bwd import run_correctness
+
+    # The same shape exercises both scatter cache entries in a single process.
+    run_correctness(joint_cube=True)
+    run_correctness(d_cmp_dtype=torch.float32, joint_cube=True)
+    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, d_cmp_dtype=torch.float32, joint_cube=True)
+    run_correctness(lengths=[127, 130], head_dim=512, coff=1, cmp_ratio=128, compact=True, d_cmp_dtype=torch.float32)
+
+
+@tilelang.testing.requires_ascend
+def test_compressor_bwd_fp32_d_cmp_keeps_ape_gradient():
+    from example_compressor_bwd import compressor_bwd
+
+    x = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+    x[0, 0, 0], x[0, 1, 0] = 4, -4
+    wkv = torch.zeros(128, 256, dtype=x.dtype)
+    wkv[:, 0] = 1
+    wgate = torch.zeros_like(wkv)
+    ape = torch.zeros(4, 128)
+    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio=4)
+    dc = 1 + 2**-9  # This FP32 value rounds to 1 in BF16.
+    d_cmp = torch.full_like(cmp, dc)
+    inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
+    _, _, _, d_ape = compressor_bwd(*inputs, cmp_ratio=4)
+    ape[0], ape[1] = dc, -dc
+    torch.testing.assert_close(d_ape.cpu(), ape, rtol=0, atol=0)
 
 
 @tilelang.testing.requires_ascend
