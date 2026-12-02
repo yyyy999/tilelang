@@ -57,25 +57,28 @@ def compressor_fill_dense_meta(num_groups):
     return main
 
 
-def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype):
+def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype, *, meta_rows=None):
     """Map one compressed block's gradients onto token rows and an APE partial."""
     if coff not in (1, 2):
         raise ValueError(f"coff must be 1 or 2, got {coff}")
     window = coff * cmp_ratio
     compress_dim = coff * head_dim
-    if tokens != num_groups * cmp_ratio:
-        raise ValueError("token count must be num_groups * cmp_ratio")
+    meta_rows = num_groups if meta_rows is None else meta_rows
+    covered = num_groups * cmp_ratio
+    if tokens < covered or meta_rows < num_groups or (tokens > covered and meta_rows == num_groups):
+        raise ValueError("token and metadata counts must cover all saved windows")
     d_tile = select_d_tile(window, cmp_ratio, coff, head_dim)
     d_tiles = head_dim // d_tile
     threads = min(256, d_tile)
     steps = (num_groups + NUM_CORES - 1) // NUM_CORES
+    tail_steps = (meta_rows - num_groups + NUM_CORES - 1) // NUM_CORES
 
     @T.prim_func
     def main(
         d_cmp: T.Tensor((num_groups, head_dim), dtype),
         score: T.Tensor((num_groups, window, head_dim), "float32"),
         kv: T.Tensor((num_groups, window, head_dim), "float32"),
-        meta: T.Tensor((num_groups, 5), "int32"),
+        meta: T.Tensor((meta_rows, 5), "int32"),
         d_new_kv: T.Tensor((tokens, compress_dim), dtype),
         d_new_score: T.Tensor((tokens, compress_dim), dtype),
         partial: T.Tensor((NUM_CORES, cmp_ratio, compress_dim), "float32"),
@@ -103,11 +106,21 @@ def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype):
                         for row in T.serial(cmp_ratio):
                             T.copy(zero_row, d_new_kv[cur + row, 0:compress_dim])
                             T.copy(zero_row, d_new_score[cur + row, 0:compress_dim])
-                    elif coff == 2:
+                    elif coff == 2:  # noqa: SIM102 (keep the static and TileLang conditions separate)
                         if meta[group, 4] == 1:
                             for row in T.serial(cmp_ratio):
                                 T.copy(zero_row[0:head_dim], d_new_kv[cur + row, 0:head_dim])
                                 T.copy(zero_row[0:head_dim], d_new_score[cur + row, 0:head_dim])
+
+            if tail_steps > 0:
+                for step in T.serial(tail_steps):
+                    entry = num_groups + step * NUM_CORES + bx
+                    if entry < meta_rows:
+                        start = meta[entry, 0]
+                        count = meta[entry, 4]
+                        for row in T.serial(count):
+                            T.copy(zero_row, d_new_kv[start + row, 0:compress_dim])
+                            T.copy(zero_row, d_new_score[start + row, 0:compress_dim])
 
             for tile in T.serial(d_tiles):
                 d0 = tile * d_tile
@@ -116,7 +129,7 @@ def compressor_scatter(num_groups, tokens, head_dim, cmp_ratio, coff, dtype):
                     T.clear(ape_hi)
                 for step in T.serial(steps):
                     group = step * NUM_CORES + bx
-                    if group < num_groups:
+                    if group < num_groups:  # noqa: SIM102 (guard the metadata load)
                         if meta[group, 3] == 1:
                             cur = meta[group, 0]
                             prev = meta[group, 1]

@@ -9,6 +9,7 @@ the supported shapes.
 from __future__ import annotations
 
 import argparse
+from itertools import accumulate
 
 import torch
 import tilelang
@@ -22,7 +23,7 @@ from kernel import (
     compressor_reduce_ape,
     compressor_scatter,
 )
-from reference import backward_rounded, compress_forward, normalize_layout
+from reference import backward_rounded, compress_forward, normalize_layout, validate_segments, window_counts
 from tilelang.profiler import do_bench
 
 _CACHE = {}
@@ -45,40 +46,47 @@ def _dtype_name(dtype):
     raise ValueError("x, wkv, wgate and d_cmp must be bfloat16 or float16")
 
 
-def _segment_lengths(flat, cu):
-    batch = cu.numel() - 1
-    return [int(cu[i + 1] - cu[i]) for i in range(batch)]
+def build_meta(lengths, used, starts, cmp_ratio, coff, device, *, counts=None):
+    """Build window routing followed by zero-only ranges for uncovered rows.
 
-
-def build_meta(lengths, used, starts, cmp_ratio, coff, device):
-    """Per-group routing: cur token, prev token, APE base, valid, zero the low half."""
-    groups = sum(length // cmp_ratio for length in lengths)
+    Window rows are (current, previous, APE base, active, clear low half).
+    Tail rows use the first and last columns for the start and row count.
+    """
+    if counts is None:
+        counts = [length // cmp_ratio for length in lengths]
+    groups = sum(counts)
     cur = torch.empty(groups, dtype=torch.int32, device=device)
     prev = torch.empty(groups, dtype=torch.int32, device=device)
     ape = torch.empty(groups, dtype=torch.int32, device=device)
     valid = torch.empty(groups, dtype=torch.int32, device=device)
-    zero_lo = torch.empty(groups, dtype=torch.int32, device=device)
+    zero_rows = torch.empty(groups, dtype=torch.int32, device=device)
+    tails = []
     base = 0
     offset = 0
-    for length, n_used, start in zip(lengths, used, starts, strict=True):
-        n_groups = length // cmp_ratio
-        n_valid = n_used // cmp_ratio
-        idx = torch.arange(n_groups, device=device, dtype=torch.int32)
-        slot = slice(offset, offset + n_groups)
-        is_valid = idx < n_valid
-        cur[slot] = base + idx * cmp_ratio
-        ape[slot] = start
-        valid[slot] = is_valid.to(torch.int32)
-        if coff == 2:
-            prev_token = base + (idx - 1) * cmp_ratio
-            prev[slot] = torch.where(is_valid & (idx > 0), prev_token, torch.full_like(prev_token, -1))
-            zero_lo[slot] = ((idx == n_valid - 1) & is_valid).to(torch.int32)
-        else:
-            prev[slot] = -1
-            zero_lo[slot] = 0
+    for length, n_used, start, n_groups in zip(lengths, used, starts, counts, strict=True):
+        if n_groups:
+            n_valid = n_used // cmp_ratio
+            idx = torch.arange(n_groups, device=device, dtype=torch.int32)
+            slot = slice(offset, offset + n_groups)
+            is_valid = idx < n_valid
+            cur[slot] = base + idx * cmp_ratio
+            ape[slot] = start
+            valid[slot] = is_valid.to(torch.int32)
+            if coff == 2:
+                prev_token = base + (idx - 1) * cmp_ratio
+                prev[slot] = torch.where(is_valid & (idx > 0), prev_token, torch.full_like(prev_token, -1))
+                zero_rows[slot] = ((idx == n_valid - 1) & is_valid).to(torch.int32)
+            else:
+                prev[slot] = -1
+                zero_rows[slot] = 0
+        for token in range(base + n_groups * cmp_ratio, base + length, cmp_ratio):
+            tails.append((token, -1, 0, 0, min(cmp_ratio, base + length - token)))
         base += length
         offset += n_groups
-    return torch.stack((cur, prev, ape, valid, zero_lo), dim=1)
+    meta = torch.stack((cur, prev, ape, valid, zero_rows), dim=1)
+    if tails:
+        meta = torch.cat((meta, torch.tensor(tails, device="cpu", dtype=torch.int32).to(device=device)), dim=0)
+    return meta
 
 
 def _pad_rows(tensor, rows):
@@ -109,6 +117,7 @@ def compressor_bwd(
     seqused=None,
     start_pos=None,
     cu_seqlens=None,
+    out_cu_seqlens=None,
     cube_blocks=None,
     joint_cube=False,
 ):
@@ -117,8 +126,11 @@ def compressor_bwd(
     ``x`` is ``[B, S, H]`` or packed ``[T, H]`` with ``cu_seqlens``. ``wkv`` and
     ``wgate`` are ``[coff * D, H]``. ``d_cmp`` is ``[groups, D]``, and
     ``softmax`` / ``kv`` are ``[groups, coff * cmp_ratio, D]`` in segment order.
-    ``H`` must be a multiple of 256. ``D`` is 128 or 512. Every segment length
-    and ``seqused`` entry must be a multiple of ``cmp_ratio``.
+    ``H`` must be a multiple of 256. ``D`` is 128 or 512. Only complete
+    windows participate. Without ``out_cu_seqlens``, each segment reserves
+    ``length // cmp_ratio`` input rows, including inactive windows past
+    ``seqused``. Passing the prefix packs only the active windows. Tokens
+    outside active windows have zero gradients.
     ``cube_blocks`` defaults to the number of AICs on the input device.
     ``joint_cube`` enables experimental dX/dW co-scheduling for projection
     widths divisible by 256.
@@ -140,6 +152,7 @@ def compressor_bwd(
         and seqused is None
         and start_pos is None
         and cu_seqlens is None
+        and out_cu_seqlens is None
     )
     if use_dense_meta:
         flat = x[0]
@@ -157,14 +170,13 @@ def compressor_bwd(
         raise ValueError(f"H must be a positive multiple of 256, got {hidden}")
     if wkv.shape != (compress_dim, hidden) or wgate.shape != (compress_dim, hidden):
         raise ValueError("wkv and wgate must both be [coff * D, H]")
-    if not use_dense_meta:
-        lengths = _segment_lengths(flat, cu)
-        for length, n_used in zip(lengths, used, strict=True):
-            if length <= 0 or length % cmp_ratio != 0 or n_used % cmp_ratio != 0 or n_used < 0 or n_used > length:
-                raise ValueError("each segment length and seqused must be a positive multiple of cmp_ratio and within the segment")
-        if any(start < 0 for start in starts):
-            raise ValueError("start_pos must be non-negative")
-    groups = tokens // cmp_ratio
+    if use_dense_meta:
+        groups = tokens // cmp_ratio
+    else:
+        lengths = cu.diff().tolist()
+        validate_segments(lengths, used, starts, cmp_ratio)
+        counts = window_counts(lengths, used, cmp_ratio, out_cu_seqlens)
+        groups = sum(counts)
     window = coff * cmp_ratio
     if d_cmp.shape != (groups, head_dim):
         raise ValueError(f"d_cmp must be [{groups}, {head_dim}]")
@@ -172,6 +184,9 @@ def compressor_bwd(
         raise ValueError(f"softmax and kv must be [{groups}, {window}, {head_dim}]")
     if softmax.dtype != torch.float32 or kv.dtype != torch.float32:
         raise ValueError("softmax and kv must be float32")
+    if groups == 0:
+        d_ape = x.new_zeros((cmp_ratio, compress_dim), dtype=torch.float32)
+        return torch.zeros_like(x), torch.zeros_like(wkv), torch.zeros_like(wgate), d_ape
 
     device = flat.device
     cube_blocks = _resolve_cube_blocks(device, cube_blocks)
@@ -185,12 +200,13 @@ def compressor_bwd(
         fill_meta = _compile("fill_dense_meta", (groups,), lambda: compressor_fill_dense_meta(groups), [])
         fill_meta(meta)
     else:
-        meta = build_meta(lengths, used, starts, cmp_ratio, coff, device)
+        meta = build_meta(lengths, used, starts, cmp_ratio, coff, device, counts=counts)
 
+    meta_rows = meta.shape[0]
     scatter = _compile(
         "scatter",
-        (groups, tokens, head_dim, cmp_ratio, coff, dtype),
-        lambda: compressor_scatter(groups, tokens, head_dim, cmp_ratio, coff, dtype),
+        (groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows),
+        lambda: compressor_scatter(groups, tokens, head_dim, cmp_ratio, coff, dtype, meta_rows=meta_rows),
         [4, 5, 6],
     )
     reduce = _compile(
@@ -245,62 +261,46 @@ def run_correctness(
     start_pos=None,
     packed=False,
     *,
+    lengths=None,
+    compact=False,
     cube_blocks=None,
     joint_cube=False,
 ):
+    if lengths is None:
+        lengths = [seq] * batch
+    else:
+        batch, seq, packed = 1, sum(lengths), True
     x, wkv, wgate, ape = _make_inputs(batch, seq, hidden, head_dim, cmp_ratio, coff, dtype)
     cu = None
     if packed:
         x = x.reshape(batch * seq, hidden)
-        cu = torch.arange(0, batch * seq + 1, seq, dtype=torch.int32)
-    _, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, seqused, start_pos, cu)
+        cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32)
+    used = lengths if seqused is None else [int(value) for value in seqused]
+    out_cu = None
+    if compact:
+        out_cu = torch.tensor(list(accumulate((n // cmp_ratio for n in used), initial=0)), dtype=torch.int32)
+    metadata = dict(seqused=seqused, start_pos=start_pos, cu_seqlens=cu, out_cu_seqlens=out_cu)
+    _, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, **metadata)
     groups = softmax.shape[0]
     d_cmp = torch.randn(groups, head_dim, dtype=dtype)
-    if seqused is not None:
-        lengths = [seq] * batch
-        used = seqused if not torch.is_tensor(seqused) else seqused.tolist()
-        offset = 0
-        for length, n_used in zip(lengths, used, strict=True):
-            n_groups = length // cmp_ratio
-            n_valid = int(n_used) // cmp_ratio
-            d_cmp[offset + n_valid : offset + n_groups] = 0
-            offset += n_groups
-    expected = backward_rounded(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio, coff, seqused, start_pos, cu)
-    actual = compressor_bwd(
-        x.npu(),
-        wkv.npu(),
-        wgate.npu(),
-        d_cmp.npu(),
-        softmax.npu(),
-        kv.npu(),
-        cmp_ratio=cmp_ratio,
-        coff=coff,
-        seqused=None if seqused is None else torch.tensor(seqused, dtype=torch.int32, device="npu"),
-        start_pos=None if start_pos is None else torch.tensor(start_pos, dtype=torch.int32, device="npu"),
-        cu_seqlens=None if cu is None else cu.npu(),
-        cube_blocks=cube_blocks,
-        joint_cube=joint_cube,
-    )
+    expected = backward_rounded(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio, coff, **metadata)
+    npu_inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
+    npu_metadata = {name: torch.as_tensor(value, dtype=torch.int32).npu() for name, value in metadata.items() if value is not None}
+    options = dict(cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks, joint_cube=joint_cube)
+    actual = compressor_bwd(*npu_inputs, **options, **npu_metadata)
     names = ("d_x", "d_wkv", "d_wgate", "d_ape")
     for name, got, ref in zip(names, actual, expected, strict=True):
         tol = 1e-3 if name == "d_ape" else 2e-2
         torch.testing.assert_close(got.cpu().float(), ref.float(), rtol=tol, atol=tol)
-    replay = compressor_bwd(
-        x.npu(),
-        wkv.npu(),
-        wgate.npu(),
-        d_cmp.npu(),
-        softmax.npu(),
-        kv.npu(),
-        cmp_ratio=cmp_ratio,
-        coff=coff,
-        seqused=None if seqused is None else torch.tensor(seqused, dtype=torch.int32, device="npu"),
-        start_pos=None if start_pos is None else torch.tensor(start_pos, dtype=torch.int32, device="npu"),
-        cu_seqlens=None if cu is None else cu.npu(),
-        cube_blocks=cube_blocks,
-        joint_cube=joint_cube,
-    )
-    for name, first, second in zip(names, actual, replay, strict=True):
+    offset = 0
+    for length, n_used in zip(lengths, used, strict=True):
+        covered = n_used // cmp_ratio * cmp_ratio
+        if covered < length:
+            tail = actual[0].view(-1, hidden)[offset + covered : offset + length]
+            torch.testing.assert_close(tail, torch.zeros_like(tail), rtol=0, atol=0)
+        offset += length
+    replay = compressor_bwd(*npu_inputs, **options, **npu_metadata)
+    for first, second in zip(actual, replay, strict=True):
         torch.testing.assert_close(first, second, rtol=0, atol=0)
     print(f"compressor_bwd ({dtype}, coff={coff}, ratio={cmp_ratio}, D={head_dim}, S={seq}): correctness passed")
 

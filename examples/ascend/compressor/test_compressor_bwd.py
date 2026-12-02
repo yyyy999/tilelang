@@ -1,17 +1,18 @@
 """Compressor backward: reference autograd check and Ascend kernel checks."""
 
+import pytest
 import torch
 import tilelang.testing
 
 from reference import backward_math, compress_forward
 
 
-def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=None, cu_seqlens=None):
+def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=None, cu_seqlens=None, *, out_cu_seqlens=None):
     x = x.detach().requires_grad_(True)
     wkv = wkv.detach().requires_grad_(True)
     wgate = wgate.detach().requires_grad_(True)
     ape = ape.detach().requires_grad_(True)
-    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, seqused, start_pos, cu_seqlens)
+    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, seqused, start_pos, cu_seqlens, out_cu_seqlens=out_cu_seqlens)
     grad = torch.randn_like(cmp)
     (cmp * grad).sum().backward()
     d_x, d_wkv, d_wgate, d_ape, _, _ = backward_math(
@@ -26,6 +27,7 @@ def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=
         seqused,
         start_pos,
         cu_seqlens,
+        out_cu_seqlens=out_cu_seqlens,
     )
     torch.testing.assert_close(d_x.view_as(x), x.grad, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(d_wkv, wkv.grad, rtol=1e-4, atol=1e-4)
@@ -74,6 +76,60 @@ def test_reference_packed_segments_match_autograd():
     _autograd_case(x, wkv, wgate, ape, ratio, coff, seqused=[8, 8], start_pos=[0, 3], cu_seqlens=cu)
 
 
+@pytest.mark.parametrize("coff", [1, 2])
+def test_reference_ragged_matches_autograd(coff):
+    torch.manual_seed(2)
+    x = torch.randn(18, 16)
+    wkv = torch.randn(coff * 8, 16) / 4
+    wgate = torch.randn_like(wkv) / 4
+    ape = torch.randn(4, coff * 8) * 0.1
+    # [3, 9, 1, 5] leaves a repeated group offset before and after the two overlap windows.
+    cu = torch.tensor([0, 3, 12, 13, 18], dtype=torch.int32)
+    out_cu = torch.tensor([0, 0, 2, 2, 3], dtype=torch.int32)
+    _autograd_case(x, wkv, wgate, ape, 4, coff, cu_seqlens=cu, out_cu_seqlens=out_cu)
+
+
+def test_ragged_zero_windows_and_bad_prefix():
+    from example_compressor_bwd import compressor_bwd
+
+    x = torch.randn(5, 256, dtype=torch.bfloat16)
+    wkv = torch.randn(256, 256, dtype=x.dtype)
+    wgate = torch.randn_like(wkv)
+    ape = torch.zeros(4, 256)
+    cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    out_cu = torch.tensor([0, 0, 0], dtype=torch.int32)
+    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, 4, 2, cu_seqlens=cu, out_cu_seqlens=out_cu)
+    assert cmp.shape == (0, 128)
+    assert softmax.shape == kv.shape == (0, 8, 128)
+    args = (x, wkv, wgate, cmp.to(x.dtype), softmax, kv)
+    actual = compressor_bwd(*args, cmp_ratio=4, coff=2, cu_seqlens=cu, out_cu_seqlens=out_cu)
+    expected = (torch.zeros_like(x), torch.zeros_like(wkv), torch.zeros_like(wgate), torch.zeros_like(ape))
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    invalid = torch.tensor([0, 1, 0], dtype=torch.int32)
+    with pytest.raises(ValueError, match="complete active windows"):
+        compressor_bwd(*args, cmp_ratio=4, coff=2, cu_seqlens=cu, out_cu_seqlens=invalid)
+
+
+def test_ragged_routing_metadata():
+    from example_compressor_bwd import build_meta
+
+    actual = build_meta([3, 9, 1, 5], [3, 9, 1, 5], [0, 0, 0, 0], 4, 2, "cpu")
+    expected = torch.tensor(
+        [
+            [3, -1, 0, 1, 0],
+            [7, 3, 0, 1, 1],
+            [13, -1, 0, 1, 1],
+            [0, -1, 0, 0, 3],
+            [11, -1, 0, 0, 1],
+            [12, -1, 0, 0, 1],
+            [17, -1, 0, 0, 1],
+        ],
+        dtype=torch.int32,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_kernel():
     from example_compressor_bwd import run_correctness
@@ -83,6 +139,19 @@ def test_compressor_bwd_kernel():
     run_correctness(batch=2, seq=128, dtype=torch.float16, seqused=[64, 128], start_pos=[1, 0], packed=True)
     # dX has five M tiles and two N tiles, so the merged tail spans two windows.
     run_correctness(seq=1280, hidden=512)
+
+
+@tilelang.testing.requires_ascend
+def test_compressor_bwd_ragged():
+    from example_compressor_bwd import run_correctness
+
+    run_correctness(lengths=[3, 5], compact=True)
+    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, joint_cube=True)
+    run_correctness(lengths=[17, 7], seqused=[5, 0], start_pos=[1, 0], compact=True, dtype=torch.float16)
+    run_correctness(lengths=[17, 7], seqused=[5, 0])
+    run_correctness(lengths=[127, 130], head_dim=512, coff=1, cmp_ratio=128, compact=True)
+    run_correctness(seq=255)
+    run_correctness(lengths=[2, 3], compact=True)
 
 
 @tilelang.testing.requires_ascend

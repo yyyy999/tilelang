@@ -31,6 +31,22 @@ multiple of 256 and `D` is 128 or 512, which covers the C4A (`D=512`,
 (`D=512`, `coff=1`, `cmp_ratio=128`) shapes. Short token counts are padded to a
 multiple of 256 only inside the GEMMs.
 
+## Variable-length inputs
+
+Pass packed `x[T,H]` and the input prefix `cu_seqlens[N+1]` to
+`compressor_bwd`. Each sequence contributes only complete windows. For
+`cmp_ratio=4` and sequence lengths `[3,5]`, the input prefix is `[0,3,8]`,
+and the optional int32 `out_cu_seqlens` is `[0,0,1]`. Pass one row of
+`d_cmp`, `softmax`, and `kv` in this example. The first three tokens and
+the last token receive zero gradients. If the entire batch has zero
+complete windows, pass empty window tensors and the operator returns zero
+gradients for all four outputs.
+
+When `seqused` is present, each sequence uses its first `seqused[i]` tokens.
+With `out_cu_seqlens`, the saved tensors contain only active windows.
+Without it, each sequence retains `length // cmp_ratio` slots, including
+inactive slots. `d_cmp` uses the same BF16 or FP16 dtype as `x`.
+
 ```bash
 python examples/ascend/compressor/example_compressor_bwd.py --no-bench
 python examples/ascend/compressor/example_compressor_bwd.py
