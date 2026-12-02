@@ -16,9 +16,11 @@ import tilelang
 
 from kernel import (
     DENSE_META_GROUP_TILE,
+    PACKED_META_MAX_RANGES,
     compressor_dw,
     compressor_dx,
     compressor_fill_dense_meta,
+    compressor_fill_packed_meta,
     compressor_joint_cube,
     compressor_reduce_ape,
     compressor_scatter,
@@ -87,6 +89,30 @@ def build_meta(lengths, used, starts, cmp_ratio, coff, device, *, counts=None):
     if tails:
         meta = torch.cat((meta, torch.tensor(tails, device="cpu", dtype=torch.int32).to(device=device)), dim=0)
     return meta
+
+
+def packed_meta_ranges(lengths, used, starts, counts, cmp_ratio, groups):
+    """Plan window and tail ranges using the already validated sequence lengths.
+
+    Each range holds (first metadata row, first token, active groups,
+    APE base, tail end). A negative tail end denotes a window range.
+    """
+    windows = []
+    tails = []
+    base = 0
+    group_offset = 0
+    tail_offset = groups
+    for length, n_used, start, count in zip(lengths, used, starts, counts, strict=True):
+        if count:
+            windows.append((group_offset, base, n_used // cmp_ratio, start, -1))
+        tail_begin = base + count * cmp_ratio
+        end = base + length
+        if tail_begin < end:
+            tails.append((tail_offset, tail_begin, 0, 0, end))
+            tail_offset += (end - tail_begin + cmp_ratio - 1) // cmp_ratio
+        group_offset += count
+        base = end
+    return windows + tails, tail_offset
 
 
 def _pad_rows(tensor, rows):
@@ -200,7 +226,21 @@ def compressor_bwd(
         fill_meta = _compile("fill_dense_meta", (groups,), lambda: compressor_fill_dense_meta(groups), [])
         fill_meta(meta)
     else:
-        meta = build_meta(lengths, used, starts, cmp_ratio, coff, device, counts=counts)
+        ranges, rows = packed_meta_ranges(lengths, used, starts, counts, cmp_ratio, groups)
+        num_ranges = len(ranges)
+        if num_ranges <= PACKED_META_MAX_RANGES:
+            pad_ranges = (-num_ranges) % 8
+            ranges += [(0, 0, 0, 0, 0)] * pad_ranges
+            ranges_dev = torch.tensor(ranges, dtype=torch.int32, device="cpu").to(device=device)
+            fill_packed = _compile(
+                "fill_packed_meta",
+                (num_ranges, rows, cmp_ratio, coff),
+                lambda: compressor_fill_packed_meta(num_ranges, rows, cmp_ratio, coff),
+                [1],
+            )
+            meta = fill_packed(ranges_dev)[:rows]
+        else:
+            meta = build_meta(lengths, used, starts, cmp_ratio, coff, device, counts=counts)
 
     meta_rows = meta.shape[0]
     scatter = _compile(

@@ -11,6 +11,8 @@ from tilelang.layout import make_ascend_l0c_layout, make_ascend_major_k_layout
 
 NUM_CORES = 32
 DENSE_META_GROUP_TILE = 32
+# At this cap the range table occupies 160 KiB of AIV unified buffer.
+PACKED_META_MAX_RANGES = 8192
 
 
 def select_d_tile(window, cmp_ratio, coff, head_dim):
@@ -52,6 +54,59 @@ def compressor_fill_dense_meta(num_groups):
                             meta_ub[row, 2] = 0
                             meta_ub[row, 3] = 1
                             meta_ub[row, 4] = T.Cast("int32", group == num_groups - 1)
+                    T.copy(meta_ub, meta[begin : begin + rows, 0:5])
+
+    return main
+
+
+def compressor_fill_packed_meta(num_ranges, meta_rows, cmp_ratio, coff):
+    """Expand sorted routing ranges into contiguous tiles of scatter metadata."""
+    # Padding keeps each DMA an integer number of 32-byte blocks.
+    ranges_padded = ((num_ranges + 7) // 8) * 8
+    rows = DENSE_META_GROUP_TILE
+    tiles = (meta_rows + rows - 1) // rows
+    blocks = min(tiles, NUM_CORES)
+    steps = (tiles + blocks - 1) // blocks
+    search_steps = (num_ranges - 1).bit_length()
+
+    @T.prim_func
+    def main(ranges: T.Tensor((ranges_padded, 5), "int32"), meta: T.Tensor((tiles * rows, 5), "int32")):
+        with T.Kernel(blocks) as bx:
+            ranges_ub = T.alloc_shared((ranges_padded, 5), "int32")
+            meta_ub = T.alloc_shared((rows, 5), "int32")
+            T.copy(ranges, ranges_ub)
+            for step in T.serial(steps):
+                tile = step * blocks + bx
+                if tile < tiles:
+                    begin = tile * rows
+                    with T.SimtVF(threads=rows):
+                        for row in T.Parallel(rows):
+                            entry = T.min(begin + row, meta_rows - 1)
+                            lo = T.alloc_var("int32", init=0)
+                            hi = T.alloc_var("int32", init=num_ranges)
+                            if search_steps > 0:
+                                for _ in T.serial(search_steps):
+                                    if lo + 1 < hi:
+                                        mid = (lo + hi) // 2
+                                        if ranges_ub[mid, 0] <= entry:
+                                            lo = mid
+                                        else:
+                                            hi = mid
+                            local = entry - ranges_ub[lo, 0]
+                            cur = ranges_ub[lo, 1] + local * cmp_ratio
+                            active = ranges_ub[lo, 2]
+                            tail_end = ranges_ub[lo, 4]
+                            meta_ub[row, 0] = cur
+                            meta_ub[row, 1] = -1
+                            meta_ub[row, 2] = ranges_ub[lo, 3]
+                            meta_ub[row, 3] = T.Cast("int32", local < active)
+                            meta_ub[row, 4] = 0
+                            if tail_end >= 0:
+                                meta_ub[row, 4] = T.min(cmp_ratio, tail_end - cur)
+                            elif coff == 2:  # noqa: SIM102 (keep the static and TileLang conditions separate)
+                                if local < active:
+                                    meta_ub[row, 1] = T.Select(local > 0, cur - cmp_ratio, -1)
+                                    meta_ub[row, 4] = T.Cast("int32", local == active - 1)
                     T.copy(meta_ub, meta[begin : begin + rows, 0:5])
 
     return main
