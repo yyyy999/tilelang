@@ -6,11 +6,11 @@ import argparse
 import csv
 from contextlib import nullcontext
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from math import isfinite
 from pathlib import Path
 
-SUITES = ("core", "length", "layout", "stress")
+SUITES = ("core", "length", "layout", "stress", "varlen")
 
 
 @dataclass(frozen=True)
@@ -23,10 +23,15 @@ class Case:
     ratio: int
     lengths: tuple[int, ...]
     packed: bool = False
+    compact: bool = False
 
     @property
     def tokens(self) -> int:
         return sum(self.lengths)
+
+    @property
+    def group_counts(self) -> tuple[int, ...]:
+        return tuple(length // self.ratio for length in self.lengths)
 
 
 def build_cases() -> list[Case]:
@@ -50,12 +55,23 @@ def build_cases() -> list[Case]:
                 shapes.append(("layout", "dense-t8196", (8196,), False))
             for suite, suffix, lengths, packed in shapes:
                 cases.append(Case(f"{model}-{mode}-{suffix}", suite, hidden, head_dim, coff, ratio, lengths, packed))
+            for n, tokens in ((32, 8192), (max_n, 131072)):
+                length = tokens // n
+                for label, lengths in (("aligned", (length,) * n), ("unaligned", (length - 1, length + 1) * (n // 2))):
+                    name = f"{model}-{mode}-varlen-n{n}-{label}"
+                    cases.append(Case(name, "varlen", hidden, head_dim, coff, ratio, lengths, packed=True, compact=True))
     return sorted(cases, key=lambda case: (SUITES.index(case.suite), len(case.lengths) >= 1024))
 
 
 def describe(case: Case) -> dict:
     n = len(case.lengths)
-    lengths = f"{n}*{case.lengths[0]}" if case.lengths.count(case.lengths[0]) == n else ",".join(map(str, case.lengths))
+    if case.lengths.count(case.lengths[0]) == n:
+        lengths = f"{n}*{case.lengths[0]}"
+    elif n % 2 == 0 and case.lengths == case.lengths[:2] * (n // 2):
+        lengths = f"{n // 2}*({case.lengths[0]},{case.lengths[1]})"
+    else:
+        lengths = ",".join(map(str, case.lengths))
+    groups = sum(case.group_counts)
     return {
         "case": case.name,
         "suite": case.suite,
@@ -68,6 +84,9 @@ def describe(case: Case) -> dict:
         "coff": case.coff,
         "ratio": case.ratio,
         "lengths": lengths,
+        "compact": case.compact,
+        "M": groups,
+        "T_effective": groups * case.ratio,
     }
 
 
@@ -81,14 +100,32 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     batch, seq = (1, case.tokens) if case.packed else (len(case.lengths), case.lengths[0])
     x, wkv, wgate, _ = _make_inputs(batch, seq, case.hidden, case.head_dim, case.ratio, case.coff, dtype, device="npu")
     cu = None
+    out_cu = None
     if case.packed:
         x = x.reshape(case.tokens, case.hidden)
         cu = torch.tensor(tuple(accumulate(case.lengths, initial=0)), device=x.device, dtype=torch.int32)
+    group_offsets = tuple(accumulate(case.group_counts, initial=0))
+    if case.compact:
+        out_cu = torch.tensor(group_offsets, device=x.device, dtype=torch.int32)
     cube_blocks = _resolve_cube_blocks(x.device, args.cube_blocks)
-    groups = case.tokens // case.ratio
+    groups = group_offsets[-1]
     window = (groups, case.coff * case.ratio, case.head_dim)
-    softmax = torch.softmax(torch.randn(window, device=x.device, dtype=torch.float32), dim=1)
+    logits = torch.randn(window, device=x.device, dtype=torch.float32)
+    masked = None
+    if case.compact and case.coff == 2:
+        first = [False] * groups
+        for start, end in pairwise(group_offsets):
+            if start < end:
+                first[start] = True
+        first = torch.tensor(first, device=x.device, dtype=torch.bool)
+        prev_rows = torch.arange(window[1], device=x.device) % 2 == 0
+        masked = first[:, None, None] & prev_rows[None, :, None]
+        logits.masked_fill_(masked, float("-inf"))
+    softmax = torch.softmax(logits, dim=1)
+    del logits
     kv = torch.randn(window, device=x.device, dtype=torch.float32)
+    if masked is not None:
+        kv.masked_fill_(masked, 0)
     d_cmp = torch.randn(groups, case.head_dim, device=x.device, dtype=dtype)
 
     def launch():
@@ -102,6 +139,7 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
             cmp_ratio=case.ratio,
             coff=case.coff,
             cu_seqlens=cu,
+            out_cu_seqlens=out_cu,
             cube_blocks=cube_blocks,
             joint_cube=args.joint_cube,
         )
@@ -132,6 +170,8 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     peak_tflops = args.peak_tflops
     if peak_tflops is None and cube_blocks == 28:
         peak_tflops = 378.0  # Ascend 950 28-AIC BF16 Cube reference peak.
+    mfu_pct = 100 * tflops / peak_tflops if tflops is not None and peak_tflops is not None else None
+    effective_fraction = groups * case.ratio / case.tokens
     return {
         "dtype": "bfloat16",
         "cube_blocks": cube_blocks,
@@ -142,7 +182,8 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
         "msprof_l2_flush": not args.no_l2_flush if msprof_us is not None else None,
         "tflops": tflops,
         "peak_tflops": peak_tflops,
-        "mfu_pct": 100 * tflops / peak_tflops if tflops is not None and peak_tflops is not None else None,
+        "mfu_pct": mfu_pct,
+        "effective_mfu_pct": mfu_pct * effective_fraction if mfu_pct is not None else None,
     }
 
 
@@ -206,7 +247,10 @@ def main():
         writer = None
         for index, case in enumerate(cases, start=1):
             shape = describe(case)
-            print(f"[{index}/{len(cases)}] {case.name} N={shape['N']} T={shape['T']} H={case.hidden} D={case.head_dim}", flush=True)
+            print(
+                f"[{index}/{len(cases)}] {case.name} N={shape['N']} T={shape['T']} M={shape['M']} H={case.hidden} D={case.head_dim}",
+                flush=True,
+            )
             metrics = benchmark_case(case, args)
             if stream is not None:
                 row = {**shape, **metrics}
@@ -215,7 +259,7 @@ def main():
                     writer.writeheader()
                 writer.writerow(row)
                 stream.flush()
-            timing_keys = ("msprof_us", "wall_us", "tflops", "mfu_pct")
+            timing_keys = ("msprof_us", "wall_us", "tflops", "mfu_pct", "effective_mfu_pct")
             print("  " + " | ".join(f"{key}={metrics[key]:.2f}" for key in timing_keys if metrics[key] is not None), flush=True)
 
 

@@ -61,8 +61,8 @@ the timed region includes the scatter and APE reduction.
 
 [benchmark_compressor_bwd.py](benchmark_compressor_bwd.py) covers the current
 BF16 backward interface for both Flash (`H=4096`) and Pro (`H=7168`), each with
-C128A, C4A, and C4Li. Every individual sequence length is aligned to its
-compression ratio. The full matrix has 64 cases.
+C128A, C4A, and C4Li. The original 64 aligned cases and the 24 varlen cases
+make up the full 88-case matrix.
 
 | Suite | Cases | Shapes and purpose |
 | --- | ---: | --- |
@@ -70,6 +70,7 @@ compression ratio. The full matrix has 64 cases.
 | `length` | 18 | Dense `N=1` with `T=r, 384, 32768` for each combination. This covers one compression group, Cube row padding, and a longer sequence. |
 | `layout` | 28 | Fixed `T=8192` with packed `N=1`, equal `N=4`, ragged `N=4` with lengths `[128,512,2048,5504]`, and equal `N=32` for each combination. The four C4 combinations also run dense `T=8196` to exercise the generic metadata path and Cube padding. |
 | `stress` | 12 | `T=131072` with dense `N=1` and packed equal lengths at the largest aligned `N` for that ratio. C4 uses `N=4096` with 32 tokens per sequence. C128 uses `N=1024` with 128 tokens per sequence. |
+| `varlen` | 24 | Packed aligned and unaligned pairs, all with explicit `out_cu_seqlens`. The pairs hold `N,T,H,D,r,c` fixed and alternate lengths `L-1,L+1` in the unaligned case. Uses `T=8192,N=32` and `T=131072` at the same `N` as `stress`. |
 
 List the matrix on any machine with Python. From the repository root on the
 same Ascend device, run the full matrix in joint Cube mode and save the CSV.
@@ -89,6 +90,25 @@ python "$bench" --case flash-c4a-dense-t8192 --cube-blocks 28 --joint-cube
 python "$bench" --suite core --cube-blocks 28 --joint-cube --output compressor_bwd_core.csv
 python "$bench" --case pro-c4li-packed-n4-ragged --cube-blocks 28 --joint-cube --backend both
 ```
+
+### Variable-length performance
+
+Compare the original Flash C4A dense case and two packed cases with the same
+`T=8192`. The packed pair uses the compact interface for both inputs.
+
+```bash
+bench=examples/ascend/compressor/benchmark_compressor_bwd.py
+python "$bench" --case flash-c4a-dense-t8192 --case flash-c4a-varlen-n32-aligned \
+  --case flash-c4a-varlen-n32-unaligned --cube-blocks 28 --joint-cube --backend both \
+  --no-l2-flush --output compressor_varlen_quick.csv
+python "$bench" --suite varlen --cube-blocks 28 --joint-cube --backend both \
+  --no-l2-flush --output compressor_varlen.csv
+```
+
+`M` is the actual number of compressed windows and `T_effective = M * ratio`
+counts tokens in complete groups. `mfu_pct` retains the original `T`-based
+formula. `effective_mfu_pct` uses `T_effective` in the same formula, so it
+discounts incomplete tails while keeping the measured device time.
 
 `msprof_us` is the device-task time used by the original benchmark. `wall_us`
 is synchronized wall time and includes host-side metadata and submission.
