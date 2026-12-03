@@ -1,8 +1,10 @@
 """Single-launch device kernels for Compressor pooling backward.
 
 AIV expands routing metadata and produces the token gradients and FP32 APE
-partials. The weight-gradient K loop keeps two L1 versions and a
-cross-iteration stage offset, so each MMA overlaps the next K tile's copy.
+partials. The projection K loops keep two counter-mode L1 versions and a
+flat stage, so the next K tile's copy uses the other bank while Cube reads
+the current one. The weight-gradient K loop keeps its own two L1 versions
+and a cross-iteration stage offset.
 On the dense aligned shape the scatter is split into row phases: AIV phase
 i+1 runs while Cube projects phase i, and the APE reduction runs while Cube
 finishes the projection.
@@ -432,9 +434,11 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        # Several loops reuse these banks, so they stay single-version.
-        # Double-buffering lives in the weight-gradient K loop.
-        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
+        # The unrolled phases and the two projection K loops all write these
+        # banks. Counter mode ping-pongs them without a stage offset, which
+        # keeps every access in an owner at one stage. The accumulator stays
+        # single-version because the K reduction reuses one L0C tile.
+        T.annotate_buffer_versions({lhs: (2, "counter"), rhs: (2, "counter"), accum: 1})
 
         light_before = T.max(bx - heavy_blocks, 0)
         light_through = T.max(bx + 1 - heavy_blocks, 0)
@@ -467,7 +471,7 @@ def _projection_buffers(dtype, tile_k):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
+        T.annotate_buffer_versions({lhs: (2, "counter"), rhs: (2, "counter"), accum: 1})
         return lhs, rhs, accum, lhs_wide, accum_wide
 
     return tile
