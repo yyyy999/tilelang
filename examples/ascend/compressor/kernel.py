@@ -300,9 +300,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     @T.macro
     def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx):
         m_tile, n_tile = aswt_swizzle(tile_idx)
-        # Two L1 versions plus a cross-iteration offset let the next K copy
-        # share the Cube pipe with the current MMA. num_stages=0 stays serial.
-        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
+        for kt in T.Pipelined(k_tiles, num_stages=stages):
             T.copy(
                 d_kv[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -315,7 +313,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
             )
             # Wait for the previous tile's Fixpipe before reusing res.
             T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=kt == 0, unit_flag_ctrl=uf_mid)
-        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
+        for kt in T.Pipelined(k_tiles, num_stages=stages):
             T.copy(
                 d_score[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -338,7 +336,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     return tile
 
 
-def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
+def _dw_tile(tokens, hidden, compress_dim, dtype, tile_k=256):
     tile_m, tile_n = 128, 256
     # Skip reduction tiles containing only padding. The GM-to-L1 copy
     # zero-fills the K tail in the final partial tile.
@@ -349,7 +347,27 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
     uf_last = 3
 
     @T.macro
-    def tile(d_kv, d_score, x, d_wkv, d_wgate, kv_l1, score_l1, x_l1, res_kv, res_score, tile_idx):
+    def tile(d_kv, d_score, x, d_wkv, d_wgate, res_kv, res_score, tile_idx):
+        # These operands belong only to this K loop, so iteration mode can
+        # double-buffer them. The shared dX banks stay single-version.
+        kv_l1 = T.alloc_l1((tile_m, tile_k), dtype)
+        score_l1 = T.alloc_l1((tile_m, tile_k), dtype)
+        x_l1 = T.alloc_l1((tile_n, tile_k), dtype)
+        T.annotate_layout(
+            {
+                kv_l1: make_ascend_major_k_layout(kv_l1),
+                score_l1: make_ascend_major_k_layout(score_l1),
+                x_l1: make_ascend_major_k_layout(x_l1),
+            }
+        )
+        if stages:
+            T.annotate_buffer_versions(
+                {
+                    kv_l1: (2, "iteration"),
+                    score_l1: (2, "iteration"),
+                    x_l1: (2, "iteration"),
+                }
+            )
         m_tile, n_tile = aswt_swizzle(tile_idx)
         m0 = m_tile * tile_m
         n0 = n_tile * tile_n
@@ -384,7 +402,7 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
 def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
     # A smaller L1 slice reduces fill time while retaining both K=64 L0 slots.
     tile_k = 128
-    dw_tile = _dw_tile(x_tokens, hidden, compress_dim, tile_k)
+    dw_tile = _dw_tile(x_tokens, hidden, compress_dim, dtype, tile_k)
     dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
     dx_count = (tokens // 256) * (hidden // 256)
     dw_count = (compress_dim // 128) * (hidden // 256)
@@ -413,9 +431,9 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        # lhs/rhs are the K-tile operands. The accumulator is a K reduction
-        # and stays single-version so the next MMA cannot overwrite it.
-        T.annotate_buffer_versions({lhs: 2, rhs: 2, accum: 1})
+        # Several loops reuse these banks, so they stay single-version.
+        # Double-buffering lives in the weight-gradient K loop.
+        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
 
         light_before = T.max(bx - heavy_blocks, 0)
         light_through = T.max(bx + 1 - heavy_blocks, 0)
@@ -428,7 +446,7 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
         # Fixpipe and MTE operations before the second phase reuses storage.
         T.ascend_pipe_barrier("PIPE_ALL")
         for dw_idx in T.Persistent([dw_count], cube_blocks, bx):
-            dw_tile(d_kv, d_score, x, d_wkv, d_wgate, lhs[0, :, :], lhs[1, :, :], rhs, accum[0, :, :], accum[1, :, :], dw_idx)
+            dw_tile(d_kv, d_score, x, d_wkv, d_wgate, accum[0, :, :], accum[1, :, :], dw_idx)
 
     return tile
 
@@ -448,7 +466,7 @@ def _projection_buffers(dtype, tile_k):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        T.annotate_buffer_versions({lhs: 2, rhs: 2, accum: 1})
+        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
         return lhs, rhs, accum, lhs_wide, accum_wide
 
     return tile
@@ -516,7 +534,7 @@ def compressor_backward(
         phase_ids = tuple(range(phases))
         bind_bufs = _projection_buffers(dtype, 128)
         dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases)
-        dw_tile = _dw_tile(tokens, hidden, width, 128)
+        dw_tile = _dw_tile(tokens, hidden, width, dtype, 128)
         dw_count = (width // 128) * (hidden // 256)
     else:
         scatter = _scatter(*scatter_args)
@@ -590,9 +608,6 @@ def compressor_backward(
                         x,
                         d_wkv,
                         d_wgate,
-                        lhs[0, :, :],
-                        lhs[1, :, :],
-                        rhs,
                         accum[0, :, :],
                         accum[1, :, :],
                         dw_idx,
