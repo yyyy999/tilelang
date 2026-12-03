@@ -67,7 +67,7 @@ def compressor_bwd(
     if d_cmp.dtype not in (x.dtype, torch.float32):
         raise ValueError("d_cmp must be float32 or use the same dtype as x")
     d_cmp_dtype = "float32" if d_cmp.dtype == torch.float32 else dtype
-    use_dense_meta = (
+    use_dense_route = (
         coff == 2
         and cmp_ratio == 4
         and x.ndim == 3
@@ -79,7 +79,7 @@ def compressor_bwd(
         and cu_seqlens is None
         and out_cu_seqlens is None
     )
-    if use_dense_meta:
+    if use_dense_route:
         flat = x[0]
     else:
         flat, cu, used, starts = layout.normalize_layout(x, seqused, start_pos, cu_seqlens)
@@ -95,7 +95,7 @@ def compressor_bwd(
         raise ValueError(f"H must be a positive multiple of 256, got {hidden}")
     if wkv.shape != (compress_dim, hidden) or wgate.shape != (compress_dim, hidden):
         raise ValueError("wkv and wgate must both be [coff * D, H]")
-    if use_dense_meta:
+    if use_dense_route:
         groups = tokens // cmp_ratio
     else:
         lengths = cu.diff().tolist()
@@ -125,7 +125,7 @@ def compressor_bwd(
             d_x, d_wkv, d_wgate, d_ape = clear()
         return d_x.view(x.shape), d_wkv, d_wgate, d_ape
 
-    if use_dense_meta:
+    if use_dense_route:
         meta_rows = groups
         num_ranges = 0
         ranges_tensor = torch.empty((1, 5), dtype=torch.int32, device=device)
@@ -139,7 +139,7 @@ def compressor_bwd(
 
     padded_tokens = (tokens + 255) // 256 * 256
     meta_tile = kernel.DENSE_META_GROUP_TILE
-    padded_meta = (meta_rows + meta_tile - 1) // meta_tile * meta_tile
+    padded_meta = 1 if use_dense_route else (meta_rows + meta_tile - 1) // meta_tile * meta_tile
     workers = min(kernel.NUM_CORES, cube_blocks)
     meta = torch.empty((padded_meta, 5), dtype=torch.int32, device=device)
     d_kv = torch.empty((padded_tokens, compress_dim), dtype=x.dtype, device=device)

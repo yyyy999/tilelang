@@ -137,18 +137,20 @@ def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
         compressor_bwd(x, weights, weights, dc, saved, saved, cmp_ratio=4)
 
 
-def test_fused_entry_launches_once_with_unpadded_x(monkeypatch):
-    x = torch.empty((1, 132, 256), dtype=torch.bfloat16)
+@pytest.mark.parametrize("tokens, meta_shape", [(128, (1, 5)), (132, (64, 5))])
+def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, meta_shape):
+    x = torch.empty((1, tokens, 256), dtype=torch.bfloat16)
     weight = torch.empty((256, 256), dtype=x.dtype)
-    dc = torch.empty((33, 128), dtype=torch.float32)
-    saved = torch.empty((33, 8, 128), dtype=dc.dtype)
+    dc = torch.empty((tokens // 4, 128), dtype=torch.float32)
+    saved = torch.empty((tokens // 4, 8, 128), dtype=dc.dtype)
     launches = []
 
-    def compile_stub(tokens, hidden, head_dim, ratio, coff, *args):
-        assert (tokens, hidden, head_dim, ratio, coff) == (132, 256, 128, 4, 2)
+    def compile_stub(token_count, hidden, head_dim, ratio, coff, *args):
+        assert (token_count, hidden, head_dim, ratio, coff) == (tokens, 256, 128, 4, 2)
 
         def launch(device_x, *inputs):
             launches.append(device_x.shape)
+            assert inputs[-4].shape == meta_shape
             assert inputs[-3].shape == inputs[-2].shape == (256, 256)
             return torch.empty((256, 256), dtype=x.dtype), weight, weight, torch.empty((4, 256), dtype=dc.dtype)
 
@@ -157,7 +159,7 @@ def test_fused_entry_launches_once_with_unpadded_x(monkeypatch):
     monkeypatch.setattr(compressor, "resolve_cube_blocks", lambda device, count: 28 if count is None else count)
     monkeypatch.setattr(compressor, "compile_compressor_bwd", compile_stub)
     dx, dwkv, dwgate, dape = compressor_bwd(x, weight, weight, dc, saved, saved, cmp_ratio=4, coff=2)
-    assert launches == [(132, 256)]
+    assert launches == [(tokens, 256)]
     assert (dx.shape, dwkv.shape, dwgate.shape, dape.shape) == (x.shape, weight.shape, weight.shape, (4, 256))
 
 

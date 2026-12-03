@@ -90,7 +90,7 @@ def describe(case: Case) -> dict:
     }
 
 
-def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
+def benchmark_case(case: Case, args: argparse.Namespace) -> dict | None:
     import torch
 
     from tilelang.profiler import do_bench
@@ -146,6 +146,11 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
             cube_blocks=cube_blocks,
         )
 
+    if args.launch_only:
+        for _ in range(args.repeat or 1):
+            launch()
+        torch.npu.synchronize()
+        return None
     launch()
     torch.npu.synchronize()
     high_n = len(case.lengths) >= 1024
@@ -211,6 +216,7 @@ def main():
     selection.add_argument("--case", action="append", help="select a case by name, repeatable")
     parser.add_argument("--start-at", help="run the selected suite starting at this case name")
     parser.add_argument("--list", action="store_true", help="list selected cases without loading the NPU runtime")
+    parser.add_argument("--launch-only", action="store_true", help="launch for an external profiler (--repeat overrides one launch)")
     parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
     parser.add_argument("--peak-tflops", type=positive_float, help="BF16 Cube peak for MFU (defaults to 378 for 28 AICs)")
     parser.add_argument("--d-cmp-dtype", choices=("bfloat16", "float32"), default="bfloat16", help="dtype of the upstream gradient")
@@ -221,6 +227,8 @@ def main():
     parser.add_argument("--repeat", type=positive_int, help="override timed iterations per case")
     parser.add_argument("--output", type=Path, help="write each completed result to a new CSV file")
     args = parser.parse_args()
+    if args.launch_only and args.output:
+        parser.error("--launch-only does not produce a timing CSV")
 
     cases = build_cases()
     if args.case:
@@ -256,6 +264,8 @@ def main():
                 flush=True,
             )
             metrics = benchmark_case(case, args)
+            if metrics is None:
+                continue
             if stream is not None:
                 row = {**shape, **metrics}
                 if writer is None:
