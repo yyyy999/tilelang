@@ -115,6 +115,8 @@ def _scatter(
         raise ValueError("two-AIV scatter needs aligned dense overlap with two channel tiles")
     threads = min(256, d_tile)
     steps = (num_groups + workers - 1) // workers
+    first_step = group_lo // workers if split_channels else 0
+    last_step = (group_hi + workers - 1) // workers if split_channels else steps
     tail_steps = (meta_rows - num_groups + workers - 1) // workers
 
     @T.macro
@@ -172,7 +174,7 @@ def _scatter(
             T.clear(ape_lo)
             if coff == 2:
                 T.clear(ape_hi)
-            for step in T.serial(steps):
+            for step in T.serial(first_step, last_step):
                 group = step * workers + bx
                 if group >= group_lo and group < group_hi:  # noqa: SIM102 (guard the metadata load)
                     if (1 if dense else meta[group, 3]) == 1:
@@ -477,7 +479,7 @@ def _projection_buffers(dtype, tile_k):
     return tile
 
 
-def _dx_phase(tokens, hidden, compress_dim, tile_k, cube_blocks, phases):
+def _dx_phase(tokens, hidden, compress_dim, tile_k, cube_blocks, phases, balance_tails):
     """One row phase of dX, using the global swizzle index of that phase."""
     dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
     phase_tiles = (tokens // 256) * (hidden // 256) // phases
@@ -485,8 +487,16 @@ def _dx_phase(tokens, hidden, compress_dim, tile_k, cube_blocks, phases):
 
     @T.macro
     def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, bx, phase_id):
-        start = phase_id * phase_tiles + bx * base + T.min(bx, tail)
-        end = phase_id * phase_tiles + (bx + 1) * base + T.min(bx + 1, tail)
+        if balance_tails:
+            # Blocks 16–27 have four dW tiles and get an extra dX tile in
+            # every phase. Rotate the other four extras among blocks 0–15.
+            extra_begin = T.min(T.max(bx - phase_id * 4, 0), 4) + T.max(bx - 16, 0)
+            extra_end = T.min(T.max(bx + 1 - phase_id * 4, 0), 4) + T.max(bx + 1 - 16, 0)
+        else:
+            extra_begin = T.min(bx, tail)
+            extra_end = T.min(bx + 1, tail)
+        start = phase_id * phase_tiles + bx * base + extra_begin
+        end = phase_id * phase_tiles + (bx + 1) * base + extra_end
         for idx in T.serial(start, end):
             dx_tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, idx)
 
@@ -538,7 +548,8 @@ def compressor_backward(
             scatters.append(_scatter(*scatter_args, group_lo, min(group_hi, groups), phase > 0, phase == 0))
         phase_ids = tuple(range(phases))
         bind_bufs = _projection_buffers(dtype, 128)
-        dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases)
+        balance_tails = split_channels and (tokens, hidden, width, cube_blocks, phases) == (8192, 4096, 1024, 28, 4)
+        dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases, balance_tails)
         dw_tile = _dw_tile(tokens, hidden, width, dtype, 128)
         dw_count = (width // 128) * (hidden // 256)
     else:
