@@ -386,13 +386,17 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
     return tile
 
 
-def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES, *, x_tokens=None):
-    """Compute dX and both dW outputs with a joint per-core tile assignment."""
+def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES, *, x_tokens):
+    """Compute dX and both dW outputs with a joint per-core tile assignment.
+
+    ``tokens`` is the 256-aligned extent of the token gradients and ``d_x``.
+    ``x_tokens`` is the true length of ``x`` and lies in ``(tokens - 256, tokens]``.
+    The weight GEMM zero-fills the final K tile instead of reading a padded ``x``.
+    """
     if any(size < 256 or size % 256 for size in (tokens, hidden, compress_dim)):
         raise ValueError("joint Cube work requires T, H, and compress_dim to be positive multiples of 256")
     if cube_blocks <= 0:
         raise ValueError("cube_blocks must be positive")
-    x_tokens = tokens if x_tokens is None else x_tokens
     if not tokens - 256 < x_tokens <= tokens:
         raise ValueError("x_tokens must round up to the padded token extent")
     # A smaller L1 slice reduces fill time while retaining both K=64 L0 slots.

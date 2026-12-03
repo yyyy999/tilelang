@@ -54,8 +54,9 @@ The vector kernel rounds token gradients to the input dtype before the Cube
 GEMMs, matching a cast-then-matmul pipeline. `d_ape` stays fp32. `H` is a
 multiple of 256 and `D` is 128 or 512, which covers the C4A (`D=512`,
 `coff=2`, `cmp_ratio=4`), C4Li (`D=128`, `coff=2`, `cmp_ratio=4`) and C128A
-(`D=512`, `coff=1`, `cmp_ratio=128`) shapes. Short token counts are padded to a
-multiple of 256 only inside the GEMMs.
+(`D=512`, `coff=1`, `cmp_ratio=128`) shapes. Token gradients and `d_x` are
+padded to a multiple of 256 inside the GEMMs. `x` keeps its true length, and
+the weight GEMM zero-fills the final K tile.
 
 ## Variable-length inputs
 

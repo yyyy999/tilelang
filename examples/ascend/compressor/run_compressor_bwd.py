@@ -48,7 +48,9 @@ def compressor_bwd(
 
     ``cube_blocks`` defaults to the number of AICs on the input device.
     The projection gradients use the joint Cube schedule, which requires
-    ``coff * D`` to be divisible by 256.
+    ``coff * D`` to be divisible by 256. ``x`` is read at its true token
+    count. The token gradients and ``d_x`` are padded to a multiple of 256,
+    and the weight GEMM zero-fills that K tail.
     """
     if coff not in (1, 2):
         raise ValueError(f"coff must be 1 or 2, got {coff}")
@@ -139,32 +141,16 @@ def compressor_bwd(
     d_new_kv, d_new_score, partial = scatter(d_cmp, softmax, kv, meta)
     d_ape = reduce(partial)
 
-    # Run the projection gradients on Cube cores.
+    # Run the projection gradients on Cube cores. x stays at its true length;
+    # the weight GEMM zero-fills the final K tile instead of padding x.
     pad = (256 - tokens % 256) % 256
     gemm_tokens = tokens + pad
     d_kv = _pad_rows(d_new_kv, pad)
     d_score = _pad_rows(d_new_score, pad)
-    gemm_key = (gemm_tokens, hidden, compress_dim, dtype, cube_blocks)
-    # Limit this specialization to the dense C4 cases with measured padding overhead.
-    use_x_tail = (
-        pad != 0
-        and dtype == "bfloat16"
-        and cube_blocks == 28
-        and x.shape == (1, 8196, hidden)
-        and hidden in (4096, 7168)
-        and cmp_ratio == 4
-        and coff == 2
-        and cu_seqlens is None
-        and out_cu_seqlens is None
-        and seqused is None
-        and start_pos is None
+    joint = compile_compressor_bwd(
+        "joint_cube", gemm_tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens=tokens
     )
-    cube_x = flat if use_x_tail else _pad_rows(flat, pad)
-    if use_x_tail:
-        joint = compile_compressor_bwd("joint_cube", *gemm_key, x_tokens=tokens)
-    else:
-        joint = compile_compressor_bwd("joint_cube", *gemm_key)
-    d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, cube_x)
+    d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, flat)
     d_x = d_x[:tokens]
     if x.ndim == 3:
         d_x = d_x.view(x.shape)
