@@ -192,19 +192,22 @@ def test_compressor_bwd_fp32_d_cmp():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_fp32_d_cmp_keeps_ape_gradient():
-    x = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+    ratio, head_dim, coff = 4, 128, 2
+    x = torch.zeros(1, ratio, 256, dtype=torch.bfloat16)
     x[0, 0, 0], x[0, 1, 0] = 4, -4
-    wkv = torch.zeros(128, 256, dtype=x.dtype)
+    wkv = torch.zeros(coff * head_dim, x.shape[-1], dtype=x.dtype)
     wkv[:, 0] = 1
     wgate = torch.zeros_like(wkv)
-    ape = torch.zeros(4, 128)
-    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio=4)
+    ape = torch.zeros(ratio, coff * head_dim)
+    cmp, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio=ratio, coff=coff)
     dc = 1 + 2**-9  # This FP32 value rounds to 1 in BF16.
     d_cmp = torch.full_like(cmp, dc)
     inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
-    _, _, _, d_ape = compressor_bwd(*inputs, cmp_ratio=4)
-    ape[0], ape[1] = dc, -dc
-    torch.testing.assert_close(d_ape.cpu(), ape, rtol=0, atol=0)
+    _, _, _, d_ape = compressor_bwd(*inputs, cmp_ratio=ratio, coff=coff)
+    # The first window masks the previous group, so only the second half contributes.
+    expected = torch.zeros_like(ape)
+    expected[0, head_dim:], expected[1, head_dim:] = dc, -dc
+    torch.testing.assert_close(d_ape.cpu(), expected, rtol=0, atol=0)
 
 
 @tilelang.testing.requires_ascend
