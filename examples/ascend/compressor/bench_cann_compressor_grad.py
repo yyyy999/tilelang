@@ -105,10 +105,11 @@ def load_backward():
             errors.append(f"{module_name}: {exc}")
             continue
         backward = getattr(module, "_compressor_backward", None)
-        if backward is None:
-            errors.append(f"{module_name}: module has no _compressor_backward")
+        builder = getattr(module, "compressor_op_builder", None)
+        if backward is None or builder is None:
+            errors.append(f"{module_name}: module has no compressor backward binding")
             continue
-        return backward
+        return backward, builder
     joined = "\n  ".join(errors)
     raise SystemExit(
         "Cannot import CompressorGrad's PyTorch binding.\n"
@@ -172,13 +173,10 @@ def byte_count(case: Case) -> int:
     )
 
 
-def launch(backward, inputs, case: Case):
+def launch(builder, inputs, case: Case):
     x, wkv, wgate, d_cmp, softmax, kv = inputs
     # pybind order is the three optional tensors, then cmp_ratio and coff.
-    # The Python wrapper takes cmp_ratio before those tensors, so call the
-    # loaded extension directly.
-    module = importlib.import_module(backward.__module__)
-    op = module.compressor_op_builder.load()
+    op = builder.load()
     return op.compressor_backward(
         d_cmp,
         x,
@@ -194,7 +192,7 @@ def launch(backward, inputs, case: Case):
     )
 
 
-def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
+def event_times(builder, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
     import torch
 
     starter = torch.npu.Event(enable_timing=True)
@@ -202,7 +200,7 @@ def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush
     for _ in range(warmup):
         if do_flush:
             flush_l2()
-        launch(backward, inputs, case)
+        launch(builder, inputs, case)
     torch.npu.synchronize()
 
     samples = []
@@ -210,7 +208,7 @@ def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush
         if do_flush:
             flush_l2()
         starter.record()
-        launch(backward, inputs, case)
+        launch(builder, inputs, case)
         ender.record()
         ender.synchronize()
         samples.append(starter.elapsed_time(ender) * 1000.0)
@@ -313,7 +311,7 @@ def prof_dir():
                 os.environ[key] = old
 
 
-def profile_launch(backward, inputs, case: Case, repeat: int, do_flush: bool) -> dict:
+def profile_launch(builder, inputs, case: Case, repeat: int, do_flush: bool) -> dict:
     import torch
     import torch_npu
 
@@ -338,7 +336,7 @@ def profile_launch(backward, inputs, case: Case, repeat: int, do_flush: bool) ->
             for _ in range(repeat):
                 if do_flush:
                     flush_l2()
-                launch(backward, inputs, case)
+                launch(builder, inputs, case)
             torch.npu.synchronize()
             prof.step()
         # The trace handler can finish writing the csv just after the profiler exits.
@@ -355,21 +353,21 @@ def tflops(flops: int, microseconds: float | None) -> float | None:
     return flops / (microseconds * 1e6)
 
 
-def run_case(backward, case: Case, args) -> dict:
+def run_case(builder, case: Case, args) -> dict:
     import torch
 
     inputs = make_inputs(case, torch.bfloat16 if args.dtype == "bfloat16" else torch.float16)
     print("  first launch, the torch extension may compile here", flush=True)
-    launch(backward, inputs, case)
+    launch(builder, inputs, case)
     torch.npu.synchronize()
 
-    samples = event_times(backward, inputs, case, args.warmup, args.repeat, not args.no_l2_flush)
+    samples = event_times(builder, inputs, case, args.warmup, args.repeat, not args.no_l2_flush)
     event_us = statistics.median(samples)
     profile = {}
     if not args.no_prof:
         print("  collecting msprof op summary", flush=True)
         try:
-            profile = profile_launch(backward, inputs, case, args.prof_repeat, not args.no_l2_flush)
+            profile = profile_launch(builder, inputs, case, args.prof_repeat, not args.no_l2_flush)
         except Exception as exc:  # noqa: BLE001 - profiling is optional next to the event time
             profile = {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -466,7 +464,7 @@ def main() -> None:
     torch.npu.set_device(args.device)
     if not args.no_l2_flush:
         bind_l2_flush()
-    backward = load_backward()
+    _backward, builder = load_backward()
 
     print(
         f"CompressorGrad bench dtype={args.dtype} T={args.tokens} device={args.device} "
@@ -483,7 +481,7 @@ def main() -> None:
             f"activation_mib≈{mebibytes:.0f}",
             flush=True,
         )
-        result = run_case(backward, case, args)
+        result = run_case(builder, case, args)
         print_result(result)
         rows.append(result)
 
