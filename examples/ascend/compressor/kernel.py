@@ -545,12 +545,15 @@ def compressor_backward(
         scatter = _scatter(*scatter_args)
         project = _joint_cube(padded, hidden, width, dtype, cube_blocks, tokens)
 
+    # The macros emit these intrinsic calls into the caller's TIR.
+    @T.macro
     def _barrier(flag):
         with T.Task():
             T.ascend_cross_core_set_flag(barrier_mode, "PIPE_MTE3", flag)
         with T.Task():
             T.ascend_cross_core_wait_flag(barrier_mode, "PIPE_S", flag)
 
+    @T.macro
     def _publish(base, core_sid):
         # Mode 0 gathers every block. Mode 4 then orders this block's AIV
         # stores before Cube's fixpipe. sid 1 is observed at base+1+16.
@@ -594,13 +597,13 @@ def compressor_backward(
             if overlap:
                 lhs, rhs, accum, lhs_wide, accum_wide = bind_bufs()
                 # Python tuple: each phase is emitted in order. AIV phase i+1
-                # runs beside AIC phase i. Flag ids alternate and are consumed
-                # before they are reused.
+                # runs beside AIC phase i. Give every in-flight phase its own
+                # flags so an AIV can never publish into a live earlier phase.
                 for phase in phase_ids:
                     if scatter_now:
                         scatters[phase](d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
-                    _barrier(8 if phase % 2 == 0 else 9)
-                    _publish(0 if phase % 2 == 0 else 2, sid)
+                    _barrier(8 + phase)
+                    _publish(2 * phase, sid)
                     T.ascend_pipe_barrier("PIPE_ALL")
                     if phase == phases - 1 and sid == 0 and worker < worker_count:
                         reduce_ape(partial, d_ape, worker)

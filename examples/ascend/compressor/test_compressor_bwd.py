@@ -3,9 +3,11 @@
 import pytest
 import torch
 import tilelang.testing
+from tvm import tirx
 
 from examples.ascend.compressor import compressor_bwd as compressor
 from examples.ascend.compressor.compressor_bwd import compressor_bwd
+from examples.ascend.compressor.kernel import compressor_backward
 from examples.ascend.compressor.layout import packed_meta_ranges
 from examples.ascend.compressor.reference import backward_math, compress_forward
 from examples.ascend.compressor.testing import run_correctness
@@ -166,6 +168,30 @@ def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, hidden, 
     dx, dwkv, dwgate, dape = compressor_bwd(x, weight, weight, dc, saved, saved, cmp_ratio=4, coff=2)
     assert launches == [(tokens, hidden)]
     assert (dx.shape, dwkv.shape, dwgate.shape, dape.shape) == (x.shape, weight.shape, weight.shape, (4, 2 * head_dim))
+
+
+@pytest.mark.parametrize(
+    "tokens, hidden, head_dim, groups, num_ranges, aiv_flags, aic_flags",
+    [(8192, 4096, 512, 2048, 0, [8, 9, 10, 11], [0, 17, 2, 19, 4, 21, 6, 23]), (132, 256, 128, 33, 1, [8, 9], [3, 20])],
+)
+def test_fused_handoffs_emit_cross_core_sync(tokens, hidden, head_dim, groups, num_ranges, aiv_flags, aic_flags):
+    fn = compressor_backward(tokens, hidden, head_dim, 4, 2, "bfloat16", "bfloat16", groups, groups, num_ranges, 28)
+    aiv_arrivals = []
+    aiv_waits = []
+    aic_waits = []
+
+    def collect(node):
+        if not isinstance(node, tirx.Call):
+            return
+        if node.op.name == "tl.ascend_cross_core_set_flag" and int(node.args[0]) == 0:
+            aiv_arrivals.append(int(node.args[2]))
+        if node.op.name == "tl.ascend_cross_core_wait_flag":
+            mode, flag = int(node.args[0]), int(node.args[2])
+            (aiv_waits if mode == 0 else aic_waits).append(flag)
+
+    tirx.stmt_functor.post_order_visit(fn.body, collect)
+    assert aiv_arrivals == aiv_waits == aiv_flags
+    assert aic_waits == aic_flags
 
 
 @tilelang.testing.requires_ascend
