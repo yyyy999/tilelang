@@ -1,10 +1,11 @@
 """Single-launch device kernels for Compressor pooling backward.
 
 AIV expands routing metadata and produces the token gradients and FP32 APE
-partials. Cube K loops keep two L1 versions and cross-iteration stage offsets,
-so each MMA overlaps the next K tile's copy. On the dense aligned shape the
-scatter is split into row phases: AIV phase i+1 runs while Cube projects
-phase i, and the APE reduction runs while Cube finishes the projection.
+partials. The weight-gradient K loop keeps two L1 versions and a
+cross-iteration stage offset, so each MMA overlaps the next K tile's copy.
+On the dense aligned shape the scatter is split into row phases: AIV phase
+i+1 runs while Cube projects phase i, and the APE reduction runs while Cube
+finishes the projection.
 """
 
 import tilelang.ascend.language as T
