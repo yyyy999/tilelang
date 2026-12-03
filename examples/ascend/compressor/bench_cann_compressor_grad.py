@@ -174,7 +174,24 @@ def byte_count(case: Case) -> int:
 
 def launch(backward, inputs, case: Case):
     x, wkv, wgate, d_cmp, softmax, kv = inputs
-    return backward(d_cmp, x, wkv, wgate, softmax, kv, case.ratio, None, None, None, case.coff)
+    # pybind order is the three optional tensors, then cmp_ratio and coff.
+    # The Python wrapper takes cmp_ratio before those tensors, so call the
+    # loaded extension directly.
+    module = importlib.import_module(backward.__module__)
+    op = module.compressor_op_builder.load()
+    return op.compressor_backward(
+        d_cmp,
+        x,
+        wkv,
+        wgate,
+        softmax,
+        kv,
+        None,
+        None,
+        None,
+        case.ratio,
+        case.coff,
+    )
 
 
 def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
