@@ -79,7 +79,7 @@ def _packed_meta(num_ranges, meta_rows, cmp_ratio, coff, workers):
     return tile
 
 
-def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype, meta_rows, d_cmp_dtype, workers, dense):
+def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype, meta_rows, d_cmp_dtype, workers, dense, split_channels):
     window = coff * cmp_ratio
     compress_dim = coff * head_dim
     covered = num_groups * cmp_ratio
@@ -87,12 +87,14 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
         raise ValueError("token and metadata counts must cover all saved windows")
     d_tile = select_d_tile(window, cmp_ratio, coff, head_dim)
     d_tiles = head_dim // d_tile
+    if split_channels and (not dense or tokens != padded_tokens or d_tiles != 2 or coff != 2):
+        raise ValueError("two-AIV scatter needs aligned dense overlap with two channel tiles")
     threads = min(256, d_tile)
     steps = (num_groups + workers - 1) // workers
     tail_steps = (meta_rows - num_groups + workers - 1) // workers
 
     @T.macro
-    def tile(d_cmp, score, kv, meta, d_new_kv, d_new_score, partial, bx):
+    def tile(d_cmp, score, kv, meta, d_new_kv, d_new_score, partial, bx, sid):
         score_ub = T.alloc_shared((window, d_tile), "float32")
         kv_ub = T.alloc_shared((window, d_tile), "float32")
         dz_ub = T.alloc_shared((window, d_tile), "float32")
@@ -124,9 +126,11 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
                         T.copy(zero_row, d_new_score[cur + row, 0:compress_dim])
                 elif coff == 2:  # noqa: SIM102 (keep the static and TileLang conditions separate)
                     if (T.Cast("int32", group == num_groups - 1) if dense else meta[group, 4]) == 1:
+                        start_col = sid * d_tile if split_channels else 0
+                        columns = d_tile if split_channels else head_dim
                         for row in T.serial(cmp_ratio):
-                            T.copy(zero_row[0:head_dim], d_new_kv[cur + row, 0:head_dim])
-                            T.copy(zero_row[0:head_dim], d_new_score[cur + row, 0:head_dim])
+                            T.copy(zero_row[0:columns], d_new_kv[cur + row, start_col : start_col + columns])
+                            T.copy(zero_row[0:columns], d_new_score[cur + row, start_col : start_col + columns])
 
         if tail_steps > 0:
             for step in T.serial(tail_steps):
@@ -138,8 +142,8 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
                         T.copy(zero_row, d_new_kv[start + row, 0:compress_dim])
                         T.copy(zero_row, d_new_score[start + row, 0:compress_dim])
 
-        for tile in T.serial(d_tiles):
-            d0 = tile * d_tile
+        for tile in T.serial(1 if split_channels else d_tiles):
+            d0 = (sid if split_channels else tile) * d_tile
             T.clear(ape_lo)
             if coff == 2:
                 T.clear(ape_hi)
@@ -388,7 +392,9 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
     return tile
 
 
-def compressor_backward(tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtype, groups, meta_rows, num_ranges, cube_blocks):
+def compressor_backward(
+    tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtype, groups, meta_rows, num_ranges, cube_blocks, split_channels=False
+):
     """Route, scatter, reduce APE and compute projection gradients in one launch."""
     width = coff * head_dim
     padded = (tokens + 255) // 256 * 256
@@ -399,7 +405,7 @@ def compressor_backward(tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtyp
     worker_count = min(NUM_CORES, cube_blocks)
     route_workers = min(route_tiles, worker_count)
     fill = _packed_meta(num_ranges, meta_rows, ratio, coff, worker_count) if not dense else None
-    scatter = _scatter(groups, tokens, padded, head_dim, ratio, coff, dtype, meta_rows, d_cmp_dtype, worker_count, dense)
+    scatter = _scatter(groups, tokens, padded, head_dim, ratio, coff, dtype, meta_rows, d_cmp_dtype, worker_count, dense, split_channels)
     reduce_ape = _reduce_ape(ratio, width, worker_count)
     project = _joint_cube(padded, hidden, width, dtype, cube_blocks, tokens)
     barrier_mode = 1 if cube_blocks == 1 else 0
@@ -442,8 +448,8 @@ def compressor_backward(tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtyp
                     T.ascend_cross_core_wait_flag(barrier_mode, "PIPE_S", 8)
             # Dense groups derive their token offsets in scatter. All AIVs
             # still join the barrier that hands the completed data to Cube.
-            if sid == 0 and worker < worker_count:
-                scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker)
+            if (True if split_channels else sid == 0) and worker < worker_count:
+                scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
             with T.Task():
                 T.ascend_cross_core_set_flag(barrier_mode, "PIPE_MTE3", 9)
             with T.Task():

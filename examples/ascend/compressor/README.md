@@ -181,6 +181,10 @@ Use `--launch-only --repeat 5` to submit five calls under an external profiler
 without starting the benchmark's own timers. Filter the external capture to
 the Compressor kernel and inspect the individual task durations.
 
+For the Flash C4A dense `T=8192` case with BF16 projections, FP32 `d_cmp`, and
+28 AICs, both AIVs in each group run scatter. Each AIV owns 256 channels of
+each projection half and writes those same columns into the shared APE partial.
+
 The CSV is created at a new path and each completed row is flushed. If a case
 fails or a run is interrupted, use its printed name with `--case` to retry
 that case or `--start-at` to resume the suite in a new CSV.

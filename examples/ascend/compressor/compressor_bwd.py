@@ -145,6 +145,12 @@ def compressor_bwd(
     d_kv = torch.empty((padded_tokens, compress_dim), dtype=x.dtype, device=device)
     d_score = torch.empty_like(d_kv)
     partial = torch.empty((workers, cmp_ratio, compress_dim), dtype=torch.float32, device=device)
+    split_channels = (
+        use_dense_route
+        and dtype == "bfloat16"
+        and d_cmp_dtype == "float32"
+        and (tokens, hidden, head_dim, cube_blocks) == (8192, 4096, 512, 28)
+    )
     launch = compile_compressor_bwd(
         tokens,
         hidden,
@@ -157,6 +163,7 @@ def compressor_bwd(
         meta_rows,
         num_ranges,
         cube_blocks,
+        split_channels,
     )
     d_x, d_wkv, d_wgate, d_ape = launch(
         flat,

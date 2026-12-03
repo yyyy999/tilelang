@@ -137,30 +137,35 @@ def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
         compressor_bwd(x, weights, weights, dc, saved, saved, cmp_ratio=4)
 
 
-@pytest.mark.parametrize("tokens, meta_shape", [(128, (1, 5)), (132, (64, 5))])
-def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, meta_shape):
-    x = torch.empty((1, tokens, 256), dtype=torch.bfloat16)
-    weight = torch.empty((256, 256), dtype=x.dtype)
-    dc = torch.empty((tokens // 4, 128), dtype=torch.float32)
-    saved = torch.empty((tokens // 4, 8, 128), dtype=dc.dtype)
+@pytest.mark.parametrize(
+    "tokens, hidden, head_dim, meta_shape, split_channels",
+    [(128, 256, 128, (1, 5), False), (132, 256, 128, (64, 5), False), (8192, 4096, 512, (1, 5), True)],
+)
+def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, hidden, head_dim, meta_shape, split_channels):
+    x = torch.empty((1, tokens, hidden), dtype=torch.bfloat16)
+    weight = torch.empty((2 * head_dim, hidden), dtype=x.dtype)
+    dc = torch.empty((tokens // 4, head_dim), dtype=torch.float32)
+    saved = torch.empty((tokens // 4, 8, head_dim), dtype=dc.dtype)
+    padded_tokens = (tokens + 255) // 256 * 256
     launches = []
 
-    def compile_stub(token_count, hidden, head_dim, ratio, coff, *args):
-        assert (token_count, hidden, head_dim, ratio, coff) == (tokens, 256, 128, 4, 2)
+    def compile_stub(token_count, hidden_size, head_size, ratio, coff, *args):
+        assert (token_count, hidden_size, head_size, ratio, coff) == (tokens, hidden, head_dim, 4, 2)
+        assert args[-1] is split_channels
 
         def launch(device_x, *inputs):
             launches.append(device_x.shape)
             assert inputs[-4].shape == meta_shape
-            assert inputs[-3].shape == inputs[-2].shape == (256, 256)
-            return torch.empty((256, 256), dtype=x.dtype), weight, weight, torch.empty((4, 256), dtype=dc.dtype)
+            assert inputs[-3].shape == inputs[-2].shape == (padded_tokens, 2 * head_dim)
+            return torch.empty((padded_tokens, hidden), dtype=x.dtype), weight, weight, torch.empty((4, 2 * head_dim), dtype=dc.dtype)
 
         return launch
 
     monkeypatch.setattr(compressor, "resolve_cube_blocks", lambda device, count: 28 if count is None else count)
     monkeypatch.setattr(compressor, "compile_compressor_bwd", compile_stub)
     dx, dwkv, dwgate, dape = compressor_bwd(x, weight, weight, dc, saved, saved, cmp_ratio=4, coff=2)
-    assert launches == [(tokens, 256)]
-    assert (dx.shape, dwkv.shape, dwgate.shape, dape.shape) == (x.shape, weight.shape, weight.shape, (4, 256))
+    assert launches == [(tokens, hidden)]
+    assert (dx.shape, dwkv.shape, dwgate.shape, dape.shape) == (x.shape, weight.shape, weight.shape, (4, 2 * head_dim))
 
 
 @tilelang.testing.requires_ascend

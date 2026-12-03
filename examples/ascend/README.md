@@ -40,7 +40,7 @@ python examples/ascend/example_vecadd.py
 python examples/ascend/example_per_token_cast_to_fp8.py
 python examples/ascend/example_per_token_cast_to_fp8.py --mode simd
 python examples/ascend/example_rmsnorm.py --no-bench
-python examples/ascend/compressor/example_compressor_bwd.py --no-bench
+PYTHONPATH=. python examples/ascend/compressor/run_compressor_bwd.py --no-bench
 python -m pytest examples/ascend/test_rmsnorm.py -q
 ```
 
