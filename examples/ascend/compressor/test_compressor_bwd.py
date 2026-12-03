@@ -5,12 +5,12 @@ import torch
 import tilelang.testing
 
 if __package__:
-    from .compressor_bwd import compressor_bwd
+    from .run_compressor_bwd import compressor_bwd
     from .compressor_test_utils import run_correctness
     from .layout import build_meta
     from .reference import backward_math, compress_forward
 else:
-    from compressor_bwd import compressor_bwd
+    from run_compressor_bwd import compressor_bwd
     from compressor_test_utils import run_correctness
     from layout import build_meta
     from reference import backward_math, compress_forward
@@ -136,6 +136,15 @@ def test_ragged_routing_metadata():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
+    x = torch.empty((1, 4, 256), dtype=torch.bfloat16)
+    weights = torch.empty((128, 256), dtype=x.dtype)
+    dc = torch.empty((1, 128), dtype=x.dtype)
+    saved = torch.empty((1, 4, 128), dtype=torch.float32)
+    with pytest.raises(ValueError, match="joint Cube work requires compress_dim divisible by 256"):
+        compressor_bwd(x, weights, weights, dc, saved, saved, cmp_ratio=4)
+
+
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_kernel():
     run_correctness()
@@ -148,7 +157,7 @@ def test_compressor_bwd_kernel():
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_ragged():
     run_correctness(lengths=[3, 5], compact=True)
-    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, joint_cube=True)
+    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True)
     run_correctness(lengths=[17, 7], seqused=[5, 0], start_pos=[1, 0], compact=True, dtype=torch.float16)
     run_correctness(lengths=[17, 7], seqused=[5, 0])
     run_correctness(lengths=[127, 130], head_dim=512, coff=1, cmp_ratio=128, compact=True)
@@ -159,9 +168,9 @@ def test_compressor_bwd_ragged():
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_fp32_d_cmp():
     # The same shape exercises both scatter cache entries in a single process.
-    run_correctness(joint_cube=True)
-    run_correctness(d_cmp_dtype=torch.float32, joint_cube=True)
-    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, d_cmp_dtype=torch.float32, joint_cube=True)
+    run_correctness()
+    run_correctness(d_cmp_dtype=torch.float32)
+    run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, d_cmp_dtype=torch.float32)
     run_correctness(lengths=[127, 130], head_dim=512, coff=1, cmp_ratio=128, compact=True, d_cmp_dtype=torch.float32)
 
 
@@ -192,9 +201,9 @@ def test_compressor_bwd_reuses_l0c_across_tiles():
 def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
     # Four dW tiles and two dX tiles on three blocks. One block skips dX,
     # and the other two reuse the same physical storage across phases.
-    run_correctness(seq=512, hidden=256, head_dim=512, coff=1, cube_blocks=3, joint_cube=True)
+    run_correctness(seq=512, hidden=256, head_dim=512, coff=1, cube_blocks=3)
 
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_joint_cube_unpadded_x_tail():
-    run_correctness(seq=8196, hidden=4096, cube_blocks=28, joint_cube=True, d_cmp_dtype=torch.float32)
+    run_correctness(seq=8196, hidden=4096, cube_blocks=28, d_cmp_dtype=torch.float32)

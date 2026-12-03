@@ -7,10 +7,10 @@ from itertools import accumulate
 import torch
 
 if __package__:
-    from .compressor_bwd import compressor_bwd
+    from .run_compressor_bwd import compressor_bwd
     from .reference import backward_rounded, compress_forward
 else:
-    from compressor_bwd import compressor_bwd
+    from run_compressor_bwd import compressor_bwd
     from reference import backward_rounded, compress_forward
 
 
@@ -41,7 +41,6 @@ def run_correctness(
     compact=False,
     d_cmp_dtype=None,
     cube_blocks=None,
-    joint_cube=False,
 ):
     if lengths is None:
         lengths = [seq] * batch
@@ -63,7 +62,7 @@ def run_correctness(
     expected = backward_rounded(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio, coff, **metadata)
     npu_inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
     npu_metadata = {name: torch.as_tensor(value, dtype=torch.int32).npu() for name, value in metadata.items() if value is not None}
-    options = dict(cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks, joint_cube=joint_cube)
+    options = dict(cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks)
     actual = compressor_bwd(*npu_inputs, **options, **npu_metadata)
     names = ("d_x", "d_wkv", "d_wgate", "d_ape")
     for name, got, ref in zip(names, actual, expected, strict=True):

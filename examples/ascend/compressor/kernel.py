@@ -1,9 +1,9 @@
-"""Ascend kernels for the compressor backward.
+"""Device kernel definitions for Compressor pooling backward.
 
-Vector cores scatter the Hadamard and softmax gradients back onto tokens and
-into a private APE partial. Cube cores then run the four projection GEMMs:
-``dX = dKv @ Wkv + dScore @ Wgate`` and ``dW = dNew^T @ X``. APE partials are
-reduced in a fixed core order, so the launch is deterministic.
+The routing kernels produce window and tail metadata. Scatter consumes that
+metadata with d_cmp, softmax and kv, and produces two per-token gradients and
+FP32 APE partials. The APE reduction returns d_ape. Joint Cube consumes the
+per-token gradients, x and the weights to return d_x, d_wkv and d_wgate.
 """
 
 import tilelang.ascend.language as T
@@ -343,34 +343,6 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     return tile
 
 
-def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
-    """``dX = dKv @ Wkv + dScore @ Wgate`` with one fp32 accumulator."""
-    tile_m = 256
-    tile_n = 256
-    tile_k = 256 if compress_dim % 256 == 0 else 128
-    if tokens % tile_m or hidden % tile_n or compress_dim % tile_k:
-        raise ValueError(f"dX tile ({tile_m}, {tile_n}, {tile_k}) does not divide {(tokens, hidden, compress_dim)}")
-    out_tiles = (tokens // tile_m) * (hidden // tile_n)
-    tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
-
-    @T.prim_func
-    def main(
-        d_kv: T.Tensor((tokens, compress_dim), dtype),
-        d_score: T.Tensor((tokens, compress_dim), dtype),
-        wkv: T.Tensor((compress_dim, hidden), dtype),
-        wgate: T.Tensor((compress_dim, hidden), dtype),
-        d_x: T.Tensor((tokens, hidden), dtype),
-    ):
-        with T.Kernel(cube_blocks) as bx:
-            a_l1 = T.alloc_l1((tile_m, tile_k), dtype)
-            b_l1 = T.alloc_l1((tile_n, tile_k), dtype)
-            res = T.alloc_l0c((tile_m, tile_n), "float32")
-            for tile_idx in T.Persistent([out_tiles], cube_blocks, bx):
-                tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx)
-
-    return main
-
-
 def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
     tile_m, tile_n = 128, 256
     # Skip reduction tiles containing only padding. The GM-to-L1 copy
@@ -412,36 +384,6 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
         T.copy(res_score, d_wgate[m0 : m0 + tile_m, n0 : n0 + tile_n], unit_flag_ctrl=uf_last)
 
     return tile
-
-
-def compressor_dw(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
-    """Compute dWkv and dWgate while sharing each X tile in L1."""
-    tile_m = 128
-    tile_n = 256
-    tile_k = 256
-    if tokens % tile_k or hidden % tile_n or compress_dim % tile_m:
-        raise ValueError(f"dW tile ({tile_m}, {tile_n}, {tile_k}) does not divide {(compress_dim, hidden, tokens)}")
-    out_tiles = (compress_dim // tile_m) * (hidden // tile_n)
-    tile = _dw_tile(tokens, hidden, compress_dim)
-
-    @T.prim_func
-    def main(
-        d_kv: T.Tensor((tokens, compress_dim), dtype),
-        d_score: T.Tensor((tokens, compress_dim), dtype),
-        x: T.Tensor((tokens, hidden), dtype),
-        d_wkv: T.Tensor((compress_dim, hidden), dtype),
-        d_wgate: T.Tensor((compress_dim, hidden), dtype),
-    ):
-        with T.Kernel(cube_blocks) as bx:
-            kv_l1 = T.alloc_l1((tile_m, tile_k), dtype)
-            score_l1 = T.alloc_l1((tile_m, tile_k), dtype)
-            x_l1 = T.alloc_l1((tile_n, tile_k), dtype)
-            res_kv = T.alloc_l0c((tile_m, tile_n), "float32")
-            res_score = T.alloc_l0c((tile_m, tile_n), "float32")
-            for tile_idx in T.Persistent([out_tiles], cube_blocks, bx):
-                tile(d_kv, d_score, x, d_wkv, d_wgate, kv_l1, score_l1, x_l1, res_kv, res_score, tile_idx)
-
-    return main
 
 
 def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES, *, x_tokens=None):

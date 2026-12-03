@@ -6,20 +6,27 @@ the gradient of the reduced vector.
 
 ## Operator entry point
 
-Import `compressor_bwd` from [compressor_bwd.py](compressor_bwd.py). It prepares
-the routing, launches pooling backward and APE reduction, then launches the
-projection gradients on Cube.
+The [runner](run_compressor_bwd.py) validates and prepares the inputs, then
+launches the device stages. The four outputs are `d_x`, `d_wkv`, `d_wgate`
+and `d_ape`.
 
 ```python
-from examples.ascend.compressor.compressor_bwd import compressor_bwd
+from examples.ascend.compressor.run_compressor_bwd import compressor_bwd
 
-d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=4, coff=2, joint_cube=True)
+d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=4, coff=2)
 ```
 
-- [kernel.py](kernel.py) defines the TileLang device kernels for routing, scatter, APE reduction and projection gradients. `joint_cube=True` launches `dX` and both `dW` outputs together.
-- [layout.py](layout.py) defines the dense and packed sequence layout and routing metadata.
-- [reference.py](reference.py) implements the PyTorch math used for correctness checks.
-- [example_compressor_bwd.py](example_compressor_bwd.py) runs correctness and a single-shape benchmark. [benchmark_compressor_bwd.py](benchmark_compressor_bwd.py) runs the performance matrix.
+[kernel.py](kernel.py) defines each stage with its device input and output
+tensors. [compressor_bwd.py](compressor_bwd.py) compiles and caches the stages.
+[layout.py](layout.py) handles dense and packed layout and routing metadata.
+[reference.py](reference.py) provides the PyTorch reference for tests.
+
+| Device stage | Inputs | Outputs |
+| --- | --- | --- |
+| Routing | Dense window indices or packed ranges | Window and tail metadata |
+| Scatter | Metadata and saved tensors `d_cmp`, `softmax`, `kv` | Two token gradients and APE partials |
+| APE reduction | Per-core APE partials | `d_ape` |
+| Joint Cube | Token gradients, `x`, `wkv`, `wgate` | `d_x`, `d_wkv`, `d_wgate` |
 
 ## Computation
 
@@ -69,11 +76,12 @@ Scatter computes the pooling gradients in FP32, then writes the projection
 gradients in the dtype of `x` for the Cube GEMMs. `d_ape` stays FP32.
 
 ```bash
-python examples/ascend/compressor/example_compressor_bwd.py --no-bench
-python examples/ascend/compressor/example_compressor_bwd.py
+python examples/ascend/compressor/run_compressor_bwd.py --no-bench
+python examples/ascend/compressor/run_compressor_bwd.py
 python -m pytest examples/ascend/compressor/test_compressor_bwd.py -q
 ```
 
+The joint Cube schedule requires `coff * D` to be a multiple of 256.
 The benchmark shape is `T=8192`, `H=4096`, `D=512`, `coff=2`, `cmp_ratio=4`.
 Reported TFLOPS count the four projection GEMMs (`8 * T * coff * D * H`) and
 the timed region includes the scatter and APE reduction.
@@ -94,22 +102,22 @@ make up the full 88-case matrix.
 | `varlen` | 24 | Packed aligned and unaligned pairs, all with explicit `out_cu_seqlens`. The pairs hold `N,T,H,D,r,c` fixed and alternate lengths `L-1,L+1` in the unaligned case. Uses `T=8192,N=32` and `T=131072` at the same `N` as `stress`. |
 
 List the matrix on any machine with Python. From the repository root on the
-same Ascend device, run the full matrix in joint Cube mode and save the CSV.
+same Ascend device, run the full matrix and save the CSV.
 
 ```bash
 bench=examples/ascend/compressor/benchmark_compressor_bwd.py
 
 python "$bench" --list
-python "$bench" --suite all --cube-blocks 28 --joint-cube --backend both --output compressor_bwd_perf.csv
+python "$bench" --suite all --cube-blocks 28 --backend both --output compressor_bwd_perf.csv
 ```
 
 Run the existing performance point first, select a suite, or rerun one case
 using the names printed by `--list`.
 
 ```bash
-python "$bench" --case flash-c4a-dense-t8192 --cube-blocks 28 --joint-cube
-python "$bench" --suite core --cube-blocks 28 --joint-cube --output compressor_bwd_core.csv
-python "$bench" --case pro-c4li-packed-n4-ragged --cube-blocks 28 --joint-cube --backend both
+python "$bench" --case flash-c4a-dense-t8192 --cube-blocks 28
+python "$bench" --suite core --cube-blocks 28 --output compressor_bwd_core.csv
+python "$bench" --case pro-c4li-packed-n4-ragged --cube-blocks 28 --backend both
 ```
 
 ### Variable-length performance
@@ -120,12 +128,12 @@ Compare the original Flash C4A dense case and two packed cases with the same
 ```bash
 bench=examples/ascend/compressor/benchmark_compressor_bwd.py
 python "$bench" --case flash-c4a-dense-t8192 --case flash-c4a-varlen-n32-aligned \
-  --case flash-c4a-varlen-n32-unaligned --cube-blocks 28 --joint-cube --backend both \
+  --case flash-c4a-varlen-n32-unaligned --cube-blocks 28 --backend both \
   --no-l2-flush --output compressor_varlen_quick.csv
-python "$bench" --suite varlen --cube-blocks 28 --joint-cube --backend both \
+python "$bench" --suite varlen --cube-blocks 28 --backend both \
   --no-l2-flush --output compressor_varlen.csv
 python "$bench" --suite varlen --d-cmp-dtype float32 --cube-blocks 28 \
-  --joint-cube --backend both --no-l2-flush --output compressor_varlen_fp32_dcmp.csv
+  --backend both --no-l2-flush --output compressor_varlen_fp32_dcmp.csv
 ```
 
 `M` is the actual number of compressed windows and `T_effective = M * ratio`
@@ -158,7 +166,7 @@ that case or `--start-at` to resume the suite in a new CSV.
 
 ```bash
 python "$bench" --suite all --start-at pro-c4a-packed-n4096-t131072 --cube-blocks 28 \
-  --joint-cube --backend both --output compressor_bwd_remaining.csv
+  --backend both --output compressor_bwd_remaining.csv
 ```
 
 If the driver reports an error from `aclrtDeviceL2CacheFlush`, the wall backend
@@ -167,7 +175,7 @@ device timings without flushing L2. The CSV column `msprof_l2_flush` records
 the selected cache protocol. Compare device timings using the same setting.
 
 ```bash
-python "$bench" --case pro-c4a-dense-t32768 --cube-blocks 28 --joint-cube --backend wall
+python "$bench" --case pro-c4a-dense-t32768 --cube-blocks 28 --backend wall
 python "$bench" --suite all --start-at pro-c4a-dense-t32768 --cube-blocks 28 \
-  --joint-cube --backend both --no-l2-flush --output compressor_bwd_no_l2_flush.csv
+  --backend both --no-l2-flush --output compressor_bwd_no_l2_flush.csv
 ```

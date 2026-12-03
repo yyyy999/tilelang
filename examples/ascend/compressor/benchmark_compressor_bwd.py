@@ -96,10 +96,10 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     from tilelang.profiler import do_bench
 
     if __package__:
-        from .compressor_bwd import _resolve_cube_blocks, compressor_bwd
+        from .run_compressor_bwd import _resolve_cube_blocks, compressor_bwd
         from .compressor_test_utils import make_inputs
     else:
-        from compressor_bwd import _resolve_cube_blocks, compressor_bwd
+        from run_compressor_bwd import _resolve_cube_blocks, compressor_bwd
         from compressor_test_utils import make_inputs
 
     dtype = torch.bfloat16
@@ -148,7 +148,6 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
             cu_seqlens=cu,
             out_cu_seqlens=out_cu,
             cube_blocks=cube_blocks,
-            joint_cube=args.joint_cube,
         )
 
     launch()
@@ -183,7 +182,7 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
         "dtype": "bfloat16",
         "d_cmp_dtype": args.d_cmp_dtype,
         "cube_blocks": cube_blocks,
-        "joint_cube": args.joint_cube,
+        "joint_cube": True,
         "warmup": warmup,
         "repeat": repeat,
         **timings,
@@ -219,7 +218,7 @@ def main():
     parser.add_argument("--cube-blocks", type=positive_int, help="override the detected AIC count")
     parser.add_argument("--peak-tflops", type=positive_float, help="BF16 Cube peak for MFU (defaults to 378 for 28 AICs)")
     parser.add_argument("--d-cmp-dtype", choices=("bfloat16", "float32"), default="bfloat16", help="dtype of the upstream gradient")
-    parser.add_argument("--joint-cube", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--joint-cube", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--backend", choices=("msprof", "wall", "both"), default="msprof")
     parser.add_argument("--no-l2-flush", action="store_true", help="collect msprof timings without calling the NPU L2 flush API")
     parser.add_argument("--warmup", type=positive_int, help="override warmups per case")
