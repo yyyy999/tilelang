@@ -105,11 +105,9 @@ def load_backward():
             errors.append(f"{module_name}: {exc}")
             continue
         backward = getattr(module, "_compressor_backward", None)
-        builder = getattr(module, "compressor_op_builder", None)
-        if backward is None or builder is None:
-            errors.append(f"{module_name}: module has no compressor backward binding")
+        if backward is None:
+            errors.append(f"{module_name}: module has no _compressor_backward")
             continue
-        accept_either_argument_order(builder)
         return backward
     joined = "\n  ".join(errors)
     raise SystemExit(
@@ -174,58 +172,10 @@ def byte_count(case: Case) -> int:
     )
 
 
-def accept_either_argument_order(builder) -> None:
-    """Reorder a Python-order pybind call without leaving the custom op.
-
-    The installed ``_compressor_backward`` forwards ``cmp_ratio`` in the slot
-    where pybind requires ``cu_seqlens``. Swapping here keeps the NPU device
-    guard installed by that custom op. A wrapper that already passes the C++
-    order has ``None`` in that slot and is left unchanged.
-    """
-    op_module = builder.load()
-    current = op_module.compressor_backward
-    if getattr(current, "_accepts_either_order", False):
-        return
-
-    def ordered(*args, **kwargs):
-        if not kwargs and len(args) == 11 and isinstance(args[6], int):
-            d_cmp, x, wkv, wgate, softmax, kv, cmp_ratio, cu_seqlens, seqused, start_pos, coff = args
-            args = (
-                d_cmp,
-                x,
-                wkv,
-                wgate,
-                softmax,
-                kv,
-                cu_seqlens,
-                seqused,
-                start_pos,
-                cmp_ratio,
-                coff,
-            )
-        return current(*args, **kwargs)
-
-    ordered._accepts_either_order = True
-    op_module.compressor_backward = ordered
-
-
 def launch(backward, inputs, case: Case):
     x, wkv, wgate, d_cmp, softmax, kv = inputs
-    # Names match the compressor tests. The adapter above corrects a wrapper
-    # that then forwards those values in Python order.
-    return backward(
-        d_cmp,
-        x,
-        wkv,
-        wgate,
-        softmax,
-        kv,
-        cu_seqlens=None,
-        seqused=None,
-        start_pos=None,
-        cmp_ratio=case.ratio,
-        coff=case.coff,
-    )
+    # pybind order: six tensors, three optional tensors, cmp_ratio, coff.
+    return backward(d_cmp, x, wkv, wgate, softmax, kv, None, None, None, case.ratio, case.coff)
 
 
 def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
@@ -502,6 +452,7 @@ def main() -> None:
         bind_l2_flush()
     backward = load_backward()
 
+    print(f"bench script: {Path(__file__).resolve()}", flush=True)
     print(
         f"CompressorGrad bench dtype={args.dtype} T={args.tokens} device={args.device} "
         f"l2_flush={not args.no_l2_flush} warmup={args.warmup} repeat={args.repeat}"
