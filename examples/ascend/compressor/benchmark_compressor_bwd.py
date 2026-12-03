@@ -92,13 +92,19 @@ def describe(case: Case) -> dict:
 
 def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     import torch
-    from example_compressor_bwd import _make_inputs, _resolve_cube_blocks, compressor_bwd
 
     from tilelang.profiler import do_bench
 
+    if __package__:
+        from .compressor_bwd import _resolve_cube_blocks, compressor_bwd
+        from .compressor_test_utils import make_inputs
+    else:
+        from compressor_bwd import _resolve_cube_blocks, compressor_bwd
+        from compressor_test_utils import make_inputs
+
     dtype = torch.bfloat16
     batch, seq = (1, case.tokens) if case.packed else (len(case.lengths), case.lengths[0])
-    x, wkv, wgate, _ = _make_inputs(batch, seq, case.hidden, case.head_dim, case.ratio, case.coff, dtype, device="npu")
+    x, wkv, wgate, _ = make_inputs(batch, seq, case.hidden, case.head_dim, case.ratio, case.coff, dtype, device="npu")
     cu = None
     out_cu = None
     if case.packed:

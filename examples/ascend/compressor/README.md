@@ -4,6 +4,25 @@ Backward of the compressor's pooling stage, the same math as CANN
 `aclnnCompressorGrad`. RMSNorm and RoPE stay outside the operator: `d_cmp` is
 the gradient of the reduced vector.
 
+## Operator entry point
+
+Import `compressor_bwd` from [compressor_bwd.py](compressor_bwd.py). It prepares
+the routing, launches pooling backward and APE reduction, then launches the
+projection gradients on Cube.
+
+```python
+from examples.ascend.compressor.compressor_bwd import compressor_bwd
+
+d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=4, coff=2, joint_cube=True)
+```
+
+- [kernel.py](kernel.py) defines the TileLang device kernels for routing, scatter, APE reduction and projection gradients. `joint_cube=True` launches `dX` and both `dW` outputs together.
+- [layout.py](layout.py) defines the dense and packed sequence layout and routing metadata.
+- [reference.py](reference.py) implements the PyTorch math used for correctness checks.
+- [example_compressor_bwd.py](example_compressor_bwd.py) runs correctness and a single-shape benchmark. [benchmark_compressor_bwd.py](benchmark_compressor_bwd.py) runs the performance matrix.
+
+## Computation
+
 For each valid group the forward builds a window, adds APE, applies softmax
 over the window, and reduces `softmax * kv_state` across that window. With
 `coff=1` the window is the group's own `cmp_ratio` tokens. With `coff=2` it is

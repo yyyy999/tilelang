@@ -4,7 +4,16 @@ import pytest
 import torch
 import tilelang.testing
 
-from reference import backward_math, compress_forward
+if __package__:
+    from .compressor_bwd import compressor_bwd
+    from .compressor_test_utils import run_correctness
+    from .layout import build_meta
+    from .reference import backward_math, compress_forward
+else:
+    from compressor_bwd import compressor_bwd
+    from compressor_test_utils import run_correctness
+    from layout import build_meta
+    from reference import backward_math, compress_forward
 
 
 def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=None, cu_seqlens=None, *, out_cu_seqlens=None):
@@ -91,8 +100,6 @@ def test_reference_ragged_matches_autograd(coff):
 
 @pytest.mark.parametrize("d_cmp_dtype", [torch.bfloat16, torch.float32])
 def test_ragged_zero_windows_and_bad_prefix(d_cmp_dtype):
-    from example_compressor_bwd import compressor_bwd
-
     x = torch.randn(5, 256, dtype=torch.bfloat16)
     wkv = torch.randn(256, 256, dtype=x.dtype)
     wgate = torch.randn_like(wkv)
@@ -113,8 +120,6 @@ def test_ragged_zero_windows_and_bad_prefix(d_cmp_dtype):
 
 
 def test_ragged_routing_metadata():
-    from example_compressor_bwd import build_meta
-
     actual = build_meta([3, 9, 1, 5], [3, 9, 1, 5], [0, 0, 0, 0], 4, 2, "cpu")
     expected = torch.tensor(
         [
@@ -133,8 +138,6 @@ def test_ragged_routing_metadata():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_kernel():
-    from example_compressor_bwd import run_correctness
-
     run_correctness()
     run_correctness(seq=256, head_dim=512, coff=1, cmp_ratio=128)
     run_correctness(batch=2, seq=128, dtype=torch.float16, seqused=[64, 128], start_pos=[1, 0], packed=True)
@@ -144,8 +147,6 @@ def test_compressor_bwd_kernel():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_ragged():
-    from example_compressor_bwd import run_correctness
-
     run_correctness(lengths=[3, 5], compact=True)
     run_correctness(lengths=[3, 9, 1, 5], head_dim=512, compact=True, joint_cube=True)
     run_correctness(lengths=[17, 7], seqused=[5, 0], start_pos=[1, 0], compact=True, dtype=torch.float16)
@@ -157,8 +158,6 @@ def test_compressor_bwd_ragged():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_fp32_d_cmp():
-    from example_compressor_bwd import run_correctness
-
     # The same shape exercises both scatter cache entries in a single process.
     run_correctness(joint_cube=True)
     run_correctness(d_cmp_dtype=torch.float32, joint_cube=True)
@@ -168,8 +167,6 @@ def test_compressor_bwd_fp32_d_cmp():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_fp32_d_cmp_keeps_ape_gradient():
-    from example_compressor_bwd import compressor_bwd
-
     x = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
     x[0, 0, 0], x[0, 1, 0] = 4, -4
     wkv = torch.zeros(128, 256, dtype=x.dtype)
@@ -187,16 +184,12 @@ def test_compressor_bwd_fp32_d_cmp_keeps_ape_gradient():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_reuses_l0c_across_tiles():
-    from example_compressor_bwd import run_correctness
-
     # dX has 64 output tiles on 32 blocks, so each block reuses its L0C.
     run_correctness(seq=2048, hidden=2048, head_dim=512)
 
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
-    from example_compressor_bwd import run_correctness
-
     # Four dW tiles and two dX tiles on three blocks. One block skips dX,
     # and the other two reuse the same physical storage across phases.
     run_correctness(seq=512, hidden=256, head_dim=512, coff=1, cube_blocks=3, joint_cube=True)
@@ -204,6 +197,4 @@ def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
 
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_joint_cube_unpadded_x_tail():
-    from example_compressor_bwd import run_correctness
-
     run_correctness(seq=8196, hidden=4096, cube_blocks=28, joint_cube=True, d_cmp_dtype=torch.float32)
