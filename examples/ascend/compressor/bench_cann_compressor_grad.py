@@ -174,10 +174,18 @@ def byte_count(case: Case) -> int:
 
 def launch(backward, inputs, case: Case):
     x, wkv, wgate, d_cmp, softmax, kv = inputs
-    # _compressor_backward takes cmp_ratio before the optional tensors and
-    # installs the NPU device guard. Calling the pybind function directly
-    # skips that guard and can segfault.
-    return backward(d_cmp, x, wkv, wgate, softmax, kv, case.ratio, None, None, None, case.coff)
+    # Keyword arguments match both wrapper signatures. The installed package
+    # places cu_seqlens before cmp_ratio, while an older copy does the reverse.
+    return backward(
+        d_cmp,
+        x,
+        wkv,
+        wgate,
+        softmax,
+        kv,
+        cmp_ratio=case.ratio,
+        coff=case.coff,
+    )
 
 
 def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
