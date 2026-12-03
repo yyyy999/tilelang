@@ -1,8 +1,10 @@
 """Single-launch device kernels for Compressor pooling backward.
 
 AIV expands routing metadata and produces the token gradients and FP32 APE
-partials. The mixed entry makes the completed token gradients available to
-Cube and reduces d_ape on AIV while Cube computes the projection gradients.
+partials. Cube K loops keep two L1 versions and cross-iteration stage offsets,
+so each MMA overlaps the next K tile's copy. On the dense aligned shape the
+scatter is split into row phases: AIV phase i+1 runs while Cube projects
+phase i, and the APE reduction runs while Cube finishes the projection.
 """
 
 import tilelang.ascend.language as T
@@ -79,12 +81,31 @@ def _packed_meta(num_ranges, meta_rows, cmp_ratio, coff, workers):
     return tile
 
 
-def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype, meta_rows, d_cmp_dtype, workers, dense, split_channels):
+def _scatter(
+    num_groups,
+    tokens,
+    padded_tokens,
+    head_dim,
+    cmp_ratio,
+    coff,
+    dtype,
+    meta_rows,
+    d_cmp_dtype,
+    workers,
+    dense,
+    split_channels,
+    group_lo=0,
+    group_hi=None,
+    accumulate_partial=False,
+    zero_workspace=True,
+):
     window = coff * cmp_ratio
     compress_dim = coff * head_dim
     covered = num_groups * cmp_ratio
     if tokens < covered or meta_rows < num_groups or (tokens > covered and meta_rows == num_groups):
         raise ValueError("token and metadata counts must cover all saved windows")
+    if group_hi is None:
+        group_hi = num_groups
     d_tile = select_d_tile(window, cmp_ratio, coff, head_dim)
     d_tiles = head_dim // d_tile
     if split_channels and (not dense or tokens != padded_tokens or d_tiles != 2 or coff != 2):
@@ -104,43 +125,44 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
             dc_low = T.alloc_shared((d_tile,), d_cmp_dtype)
         dc_fp = T.alloc_shared((d_tile,), "float32")
         ape_lo = T.alloc_shared((cmp_ratio, d_tile), "float32")
-        zero_row = T.alloc_shared((compress_dim,), dtype)
         if coff == 2:
             ape_hi = T.alloc_shared((cmp_ratio, d_tile), "float32")
-        T.clear(zero_row)
 
-        for step in T.serial((padded_tokens - tokens + workers - 1) // workers):
-            row = tokens + step * workers + bx
-            if row < padded_tokens:
-                T.copy(zero_row, d_new_kv[row, :])
-                T.copy(zero_row, d_new_score[row, :])
+        if zero_workspace:
+            zero_row = T.alloc_shared((compress_dim,), dtype)
+            T.clear(zero_row)
+            for step in T.serial((padded_tokens - tokens + workers - 1) // workers):
+                row = tokens + step * workers + bx
+                if row < padded_tokens:
+                    T.copy(zero_row, d_new_kv[row, :])
+                    T.copy(zero_row, d_new_score[row, :])
 
-        for step in T.serial(steps):
-            group = step * workers + bx
-            if group < num_groups:
-                cur = group * cmp_ratio if dense else meta[group, 0]
-                valid = 1 if dense else meta[group, 3]
-                if valid == 0:
-                    for row in T.serial(cmp_ratio):
-                        T.copy(zero_row, d_new_kv[cur + row, 0:compress_dim])
-                        T.copy(zero_row, d_new_score[cur + row, 0:compress_dim])
-                elif coff == 2:  # noqa: SIM102 (keep the static and TileLang conditions separate)
-                    if (T.Cast("int32", group == num_groups - 1) if dense else meta[group, 4]) == 1:
-                        start_col = sid * d_tile if split_channels else 0
-                        columns = d_tile if split_channels else head_dim
+            for step in T.serial(steps):
+                group = step * workers + bx
+                if group < num_groups:
+                    cur = group * cmp_ratio if dense else meta[group, 0]
+                    valid = 1 if dense else meta[group, 3]
+                    if valid == 0:
                         for row in T.serial(cmp_ratio):
-                            T.copy(zero_row[0:columns], d_new_kv[cur + row, start_col : start_col + columns])
-                            T.copy(zero_row[0:columns], d_new_score[cur + row, start_col : start_col + columns])
+                            T.copy(zero_row, d_new_kv[cur + row, 0:compress_dim])
+                            T.copy(zero_row, d_new_score[cur + row, 0:compress_dim])
+                    elif coff == 2:  # noqa: SIM102 (keep the static and TileLang conditions separate)
+                        if (T.Cast("int32", group == num_groups - 1) if dense else meta[group, 4]) == 1:
+                            start_col = sid * d_tile if split_channels else 0
+                            columns = d_tile if split_channels else head_dim
+                            for row in T.serial(cmp_ratio):
+                                T.copy(zero_row[0:columns], d_new_kv[cur + row, start_col : start_col + columns])
+                                T.copy(zero_row[0:columns], d_new_score[cur + row, start_col : start_col + columns])
 
-        if tail_steps > 0:
-            for step in T.serial(tail_steps):
-                entry = num_groups + step * workers + bx
-                if entry < meta_rows:
-                    start = meta[entry, 0]
-                    count = meta[entry, 4]
-                    for row in T.serial(count):
-                        T.copy(zero_row, d_new_kv[start + row, 0:compress_dim])
-                        T.copy(zero_row, d_new_score[start + row, 0:compress_dim])
+            if tail_steps > 0:
+                for step in T.serial(tail_steps):
+                    entry = num_groups + step * workers + bx
+                    if entry < meta_rows:
+                        start = meta[entry, 0]
+                        count = meta[entry, 4]
+                        for row in T.serial(count):
+                            T.copy(zero_row, d_new_kv[start + row, 0:compress_dim])
+                            T.copy(zero_row, d_new_score[start + row, 0:compress_dim])
 
         for tile in T.serial(1 if split_channels else d_tiles):
             d0 = (sid if split_channels else tile) * d_tile
@@ -149,7 +171,7 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
                 T.clear(ape_hi)
             for step in T.serial(steps):
                 group = step * workers + bx
-                if group < num_groups:  # noqa: SIM102 (guard the metadata load)
+                if group >= group_lo and group < group_hi:  # noqa: SIM102 (guard the metadata load)
                     if (1 if dense else meta[group, 3]) == 1:
                         cur = group * cmp_ratio if dense else meta[group, 0]
                         prev = T.Select(group == 0, -1, cur - cmp_ratio) if dense else meta[group, 1]
@@ -200,8 +222,22 @@ def _scatter(num_groups, tokens, padded_tokens, head_dim, cmp_ratio, coff, dtype
                                 for row in T.serial(cmp_ratio):
                                     T.copy(dk_bf[row * 2, 0:d_tile], d_new_kv[prev + row, d0 : d0 + d_tile])
                                     T.copy(dz_bf[row * 2, 0:d_tile], d_new_score[prev + row, d0 : d0 + d_tile])
+            if accumulate_partial:
+                prev_lo = T.alloc_shared((cmp_ratio, d_tile), "float32")
+                T.copy(partial[bx, 0:cmp_ratio, d0 : d0 + d_tile], prev_lo)
+                for row in T.serial(cmp_ratio):
+                    with T.SimtVF(threads=threads):
+                        for col in T.Parallel(d_tile):
+                            ape_lo[row, col] = ape_lo[row, col] + prev_lo[row, col]
             T.copy(ape_lo, partial[bx, 0:cmp_ratio, d0 : d0 + d_tile])
             if coff == 2:
+                if accumulate_partial:
+                    prev_hi = T.alloc_shared((cmp_ratio, d_tile), "float32")
+                    T.copy(partial[bx, 0:cmp_ratio, head_dim + d0 : head_dim + d0 + d_tile], prev_hi)
+                    for row in T.serial(cmp_ratio):
+                        with T.SimtVF(threads=threads):
+                            for col in T.Parallel(d_tile):
+                                ape_hi[row, col] = ape_hi[row, col] + prev_hi[row, col]
                 T.copy(ape_hi, partial[bx, 0:cmp_ratio, head_dim + d0 : head_dim + d0 + d_tile])
 
     return tile
@@ -264,7 +300,9 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     @T.macro
     def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx):
         m_tile, n_tile = aswt_swizzle(tile_idx)
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        # Two L1 versions plus a cross-iteration offset let the next K copy
+        # share the Cube pipe with the current MMA. num_stages=0 stays serial.
+        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
             T.copy(
                 d_kv[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -277,7 +315,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
             )
             # Wait for the previous tile's Fixpipe before reusing res.
             T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=kt == 0, unit_flag_ctrl=uf_mid)
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
             T.copy(
                 d_score[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -315,7 +353,7 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
         m_tile, n_tile = aswt_swizzle(tile_idx)
         m0 = m_tile * tile_m
         n0 = n_tile * tile_n
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
             k0 = kt * tile_k
             T.copy(d_kv[k0 : k0 + tile_k, m0 : m0 + tile_m], kv_l1, transpose=True)
             T.copy(d_score[k0 : k0 + tile_k, m0 : m0 + tile_m], score_l1, transpose=True)
@@ -375,6 +413,9 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
+        # lhs/rhs are the K-tile operands. The accumulator is a K reduction
+        # and stays single-version so the next MMA cannot overwrite it.
+        T.annotate_buffer_versions({lhs: 2, rhs: 2, accum: 1})
 
         light_before = T.max(bx - heavy_blocks, 0)
         light_through = T.max(bx + 1 - heavy_blocks, 0)
@@ -392,6 +433,43 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
     return tile
 
 
+def _projection_buffers(dtype, tile_k):
+    @T.macro
+    def tile():
+        lhs = T.alloc_l1((2, 128, tile_k), dtype)
+        rhs = T.alloc_l1((256, tile_k), dtype)
+        accum = T.alloc_l0c((2, 128, 256), "float32")
+        lhs_wide = T.reshape(lhs, (256, tile_k))
+        accum_wide = T.reshape(accum, (256, 256))
+        T.annotate_layout(
+            {
+                lhs: make_ascend_major_k_layout(lhs),
+                lhs_wide: make_ascend_major_k_layout(lhs_wide),
+                accum_wide: make_ascend_l0c_layout(accum_wide),
+            }
+        )
+        T.annotate_buffer_versions({lhs: 2, rhs: 2, accum: 1})
+        return lhs, rhs, accum, lhs_wide, accum_wide
+
+    return tile
+
+
+def _dx_phase(tokens, hidden, compress_dim, tile_k, cube_blocks, phases):
+    """One row phase of dX, using the global swizzle index of that phase."""
+    dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
+    phase_tiles = (tokens // 256) * (hidden // 256) // phases
+    base, tail = divmod(phase_tiles, cube_blocks)
+
+    @T.macro
+    def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, bx, phase_id):
+        start = phase_id * phase_tiles + bx * base + T.min(bx, tail)
+        end = phase_id * phase_tiles + (bx + 1) * base + T.min(bx + 1, tail)
+        for idx in T.serial(start, end):
+            dx_tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, idx)
+
+    return tile
+
+
 def compressor_backward(
     tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtype, groups, meta_rows, num_ranges, cube_blocks, split_channels=False
 ):
@@ -405,10 +483,60 @@ def compressor_backward(
     worker_count = min(NUM_CORES, cube_blocks)
     route_workers = min(route_tiles, worker_count)
     fill = _packed_meta(num_ranges, meta_rows, ratio, coff, worker_count) if not dense else None
-    scatter = _scatter(groups, tokens, padded, head_dim, ratio, coff, dtype, meta_rows, d_cmp_dtype, worker_count, dense, split_channels)
     reduce_ape = _reduce_ape(ratio, width, worker_count)
-    project = _joint_cube(padded, hidden, width, dtype, cube_blocks, tokens)
+    # Swizzle windows are 4 row tiles. Two phases need M divisible by 8 so
+    # each phase's tile indices are exactly that phase's rows; four phases
+    # need M divisible by 16. Every AIC owns tiles in every phase, so the
+    # Cube work of phase i covers the AIV scatter of phase i+1.
+    m_tiles = tokens // 256 if tokens % 256 == 0 else 0
+    phases = 4 if m_tiles % 16 == 0 else 2
+    phase_tiles = m_tiles * (hidden // 256) // phases if hidden % 256 == 0 and phases else 0
+    overlap = (
+        dense
+        and tokens == padded
+        and groups * ratio == tokens
+        and m_tiles % 8 == 0
+        and hidden % 256 == 0
+        and 0 < ratio <= 256
+        and 256 % ratio == 0
+        and coff in (1, 2)
+        and phase_tiles >= cube_blocks
+    )
+    scatter_args = (groups, tokens, padded, head_dim, ratio, coff, dtype, meta_rows, d_cmp_dtype, worker_count, dense, split_channels)
     barrier_mode = 1 if cube_blocks == 1 else 0
+    if overlap:
+        phase_groups = groups // phases
+        # coff=2 writes the previous group's low channels, so phase i also
+        # consumes the first group of phase i+1. Later phases skip that group.
+        scatters = []
+        for phase in range(phases):
+            group_lo = phase * phase_groups + (1 if coff == 2 and phase else 0)
+            group_hi = groups if phase == phases - 1 else (phase + 1) * phase_groups + (1 if coff == 2 else 0)
+            scatters.append(_scatter(*scatter_args, group_lo, min(group_hi, groups), phase > 0, phase == 0))
+        phase_ids = tuple(range(phases))
+        bind_bufs = _projection_buffers(dtype, 128)
+        dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases)
+        dw_tile = _dw_tile(tokens, hidden, width, 128)
+        dw_count = (width // 128) * (hidden // 256)
+    else:
+        scatter = _scatter(*scatter_args)
+        project = _joint_cube(padded, hidden, width, dtype, cube_blocks, tokens)
+
+    def _barrier(flag):
+        with T.Task():
+            T.ascend_cross_core_set_flag(barrier_mode, "PIPE_MTE3", flag)
+        with T.Task():
+            T.ascend_cross_core_wait_flag(barrier_mode, "PIPE_S", flag)
+
+    def _publish(base, core_sid):
+        # Mode 0 gathers every block. Mode 4 then orders this block's AIV
+        # stores before Cube's fixpipe. sid 1 is observed at base+1+16.
+        with T.Task():
+            T.ascend_cross_core_set_flag(4, "PIPE_MTE3", base + core_sid)
+        with T.Task():
+            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", base)
+        with T.Task():
+            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", base + 17)
 
     @T.prim_func
     def main(
@@ -439,32 +567,57 @@ def compressor_backward(
             T.assume_no_conflict(partial)
             T.assume_no_conflict(d_ape)
             worker = bx
-            if not dense:
-                if sid == 0 and worker < route_workers:
-                    fill(ranges, meta, worker)
+            scatter_now = (True if split_channels else sid == 0) and worker < worker_count
+            if overlap:
+                lhs, rhs, accum, lhs_wide, accum_wide = bind_bufs()
+                # Python tuple: each phase is emitted in order. AIV phase i+1
+                # runs beside AIC phase i. Flag ids alternate and are consumed
+                # before they are reused.
+                for phase in phase_ids:
+                    if scatter_now:
+                        scatters[phase](d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
+                    _barrier(8 if phase % 2 == 0 else 9)
+                    _publish(0 if phase % 2 == 0 else 2, sid)
+                    T.ascend_pipe_barrier("PIPE_ALL")
+                    if phase == phases - 1 and sid == 0 and worker < worker_count:
+                        reduce_ape(partial, d_ape, worker)
+                    dx_phase(d_kv, d_score, wkv, wgate, d_x, lhs_wide, rhs, accum_wide, bx, phase)
+                T.ascend_pipe_barrier("PIPE_ALL")
+                for dw_idx in T.Persistent([dw_count], cube_blocks, bx):
+                    dw_tile(
+                        d_kv,
+                        d_score,
+                        x,
+                        d_wkv,
+                        d_wgate,
+                        lhs[0, :, :],
+                        lhs[1, :, :],
+                        rhs,
+                        accum[0, :, :],
+                        accum[1, :, :],
+                        dw_idx,
+                    )
+            else:
+                if not dense:
+                    if sid == 0 and worker < route_workers:
+                        fill(ranges, meta, worker)
+                    _barrier(8)
+                # Dense groups derive their token offsets in scatter. All AIVs
+                # still join the barrier that hands the completed data to Cube.
+                if scatter_now:
+                    scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
+                _barrier(9)
                 with T.Task():
-                    T.ascend_cross_core_set_flag(barrier_mode, "PIPE_MTE3", 8)
+                    T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 3 + sid)
+                if sid == 0 and worker < worker_count:
+                    reduce_ape(partial, d_ape, worker)
+                # Wait for both local AIVs after all AIV writes are visible.
                 with T.Task():
-                    T.ascend_cross_core_wait_flag(barrier_mode, "PIPE_S", 8)
-            # Dense groups derive their token offsets in scatter. All AIVs
-            # still join the barrier that hands the completed data to Cube.
-            if (True if split_channels else sid == 0) and worker < worker_count:
-                scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
-            with T.Task():
-                T.ascend_cross_core_set_flag(barrier_mode, "PIPE_MTE3", 9)
-            with T.Task():
-                T.ascend_cross_core_wait_flag(barrier_mode, "PIPE_S", 9)
-            with T.Task():
-                T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 3 + sid)
-            if sid == 0 and worker < worker_count:
-                reduce_ape(partial, d_ape, worker)
-            # Wait for both local AIVs after all AIV writes are visible.
-            with T.Task():
-                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 3)
-            with T.Task():
-                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 20)
-            T.ascend_pipe_barrier("PIPE_ALL")
-            project(d_kv, d_score, wkv, wgate, x, d_x, d_wkv, d_wgate, bx)
+                    T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 3)
+                with T.Task():
+                    T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 20)
+                T.ascend_pipe_barrier("PIPE_ALL")
+                project(d_kv, d_score, wkv, wgate, x, d_x, d_wkv, d_wgate, bx)
 
     return main
 
