@@ -4,16 +4,11 @@ import pytest
 import torch
 import tilelang.testing
 
-if __package__:
-    from .run_compressor_bwd import compressor_bwd
-    from .compressor_test_utils import run_correctness
-    from .layout import build_meta
-    from .reference import backward_math, compress_forward
-else:
-    from run_compressor_bwd import compressor_bwd
-    from compressor_test_utils import run_correctness
-    from layout import build_meta
-    from reference import backward_math, compress_forward
+from examples.ascend.compressor import compressor_bwd as compressor
+from examples.ascend.compressor.compressor_bwd import compressor_bwd
+from examples.ascend.compressor.layout import packed_meta_ranges
+from examples.ascend.compressor.reference import backward_math, compress_forward
+from examples.ascend.compressor.testing import run_correctness
 
 
 def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=None, cu_seqlens=None, *, out_cu_seqlens=None):
@@ -119,21 +114,18 @@ def test_ragged_zero_windows_and_bad_prefix(d_cmp_dtype):
         compressor_bwd(*args, cmp_ratio=4, coff=2, cu_seqlens=cu, out_cu_seqlens=invalid)
 
 
-def test_ragged_routing_metadata():
-    actual = build_meta([3, 9, 1, 5], [3, 9, 1, 5], [0, 0, 0, 0], 4, 2, "cpu")
-    expected = torch.tensor(
-        [
-            [3, -1, 0, 1, 0],
-            [7, 3, 0, 1, 1],
-            [13, -1, 0, 1, 1],
-            [0, -1, 0, 0, 3],
-            [11, -1, 0, 0, 1],
-            [12, -1, 0, 0, 1],
-            [17, -1, 0, 0, 1],
-        ],
-        dtype=torch.int32,
-    )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+def test_ragged_routing_ranges():
+    lengths = [3, 9, 1, 5]
+    ranges, rows = packed_meta_ranges(lengths, lengths, [0, 0, 0, 0], [0, 2, 0, 1], 4, 3)
+    assert rows == 7
+    assert ranges == [
+        (0, 3, 2, 0, -1),
+        (2, 13, 1, 0, -1),
+        (3, 0, 0, 0, 3),
+        (4, 11, 0, 0, 12),
+        (5, 12, 0, 0, 13),
+        (6, 17, 0, 0, 18),
+    ]
 
 
 def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
@@ -143,6 +135,30 @@ def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
     saved = torch.empty((1, 4, 128), dtype=torch.float32)
     with pytest.raises(ValueError, match="joint Cube work requires compress_dim divisible by 256"):
         compressor_bwd(x, weights, weights, dc, saved, saved, cmp_ratio=4)
+
+
+def test_fused_entry_launches_once_with_unpadded_x(monkeypatch):
+    x = torch.empty((1, 132, 256), dtype=torch.bfloat16)
+    weight = torch.empty((256, 256), dtype=x.dtype)
+    dc = torch.empty((33, 128), dtype=torch.float32)
+    saved = torch.empty((33, 8, 128), dtype=dc.dtype)
+    launches = []
+
+    def compile_stub(tokens, hidden, head_dim, ratio, coff, *args):
+        assert (tokens, hidden, head_dim, ratio, coff) == (132, 256, 128, 4, 2)
+
+        def launch(device_x, *inputs):
+            launches.append(device_x.shape)
+            assert inputs[-3].shape == inputs[-2].shape == (256, 256)
+            return torch.empty((256, 256), dtype=x.dtype), weight, weight, torch.empty((4, 256), dtype=dc.dtype)
+
+        return launch
+
+    monkeypatch.setattr(compressor, "resolve_cube_blocks", lambda device, count: 28 if count is None else count)
+    monkeypatch.setattr(compressor, "compile_compressor_bwd", compile_stub)
+    dx, dwkv, dwgate, dape = compressor_bwd(x, weight, weight, dc, saved, saved, cmp_ratio=4, coff=2)
+    assert launches == [(132, 256)]
+    assert (dx.shape, dwkv.shape, dwgate.shape, dape.shape) == (x.shape, weight.shape, weight.shape, (4, 256))
 
 
 @tilelang.testing.requires_ascend

@@ -1,4 +1,4 @@
-"""Input generation and four-gradient checks for Compressor examples."""
+"""Input generation and correctness checks for Compressor backward."""
 
 from __future__ import annotations
 
@@ -6,12 +6,8 @@ from itertools import accumulate
 
 import torch
 
-if __package__:
-    from .run_compressor_bwd import compressor_bwd
-    from .reference import backward_rounded, compress_forward
-else:
-    from run_compressor_bwd import compressor_bwd
-    from reference import backward_rounded, compress_forward
+from examples.ascend.compressor.compressor_bwd import compressor_bwd
+from examples.ascend.compressor.reference import backward_rounded, compress_forward
 
 
 def make_inputs(batch, seq, hidden, head_dim, cmp_ratio, coff, dtype, device="cpu"):

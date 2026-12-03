@@ -6,20 +6,35 @@ the gradient of the reduced vector.
 
 ## Operator entry point
 
-The [runner](run_compressor_bwd.py) validates and prepares the inputs, then
-launches the device stages. The four outputs are `d_x`, `d_wkv`, `d_wgate`
-and `d_ape`.
+[compressor_bwd.py](compressor_bwd.py) validates and prepares the inputs, launches
+the fused kernel, and returns `d_x`, `d_wkv`, `d_wgate`, and `d_ape`.
 
 ```python
-from examples.ascend.compressor.run_compressor_bwd import compressor_bwd
+from examples.ascend.compressor.compressor_bwd import compressor_bwd
 
 d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio=4, coff=2)
 ```
 
-[kernel.py](kernel.py) defines each stage with its device input and output
-tensors. [compressor_bwd.py](compressor_bwd.py) compiles and caches the stages.
-[layout.py](layout.py) handles dense and packed layout and routing metadata.
-[reference.py](reference.py) provides the PyTorch reference for tests.
+| Files | Purpose |
+| --- | --- |
+| [kernel.py](kernel.py) | Fused backward and zero-gradient kernels |
+| [compressor_bwd.py](compressor_bwd.py) | Host preparation and cached compilation |
+| [layout.py](layout.py) | Sequence layout and routing metadata shared with the reference |
+| [reference.py](reference.py) | PyTorch reference |
+| [testing.py](testing.py) | Input generation and correctness checks |
+| [run_compressor_bwd.py](run_compressor_bwd.py) | Correctness checks and the regression benchmark |
+| [benchmark_compressor_bwd.py](benchmark_compressor_bwd.py) | Shape and layout performance matrix |
+| [test_compressor_bwd.py](test_compressor_bwd.py) | Regression tests |
+
+## Device stages
+
+The four stages execute in one `T.MixedKernel` launch. AIV workers synchronize
+after routing and after scatter. Once scatter has published its workspace,
+AIV reduces APE while Cube computes the projection gradients. The host only
+provides the packed range table and allocates the workspaces.
+
+The mixed kernel uses an all-AIV barrier, so `cube_blocks` must be within the
+device's physical AIC count. Packed routing supports up to 8192 ranges.
 
 | Device stage | Inputs | Outputs |
 | --- | --- | --- |
@@ -55,8 +70,8 @@ GEMMs, matching a cast-then-matmul pipeline. `d_ape` stays fp32. `H` is a
 multiple of 256 and `D` is 128 or 512, which covers the C4A (`D=512`,
 `coff=2`, `cmp_ratio=4`), C4Li (`D=128`, `coff=2`, `cmp_ratio=4`) and C128A
 (`D=512`, `coff=1`, `cmp_ratio=128`) shapes. Token gradients and `d_x` are
-padded to a multiple of 256 inside the GEMMs. `x` keeps its true length, and
-the weight GEMM zero-fills the final K tile.
+padded to a multiple of 256 within the fused kernel. `x` keeps its true length,
+and the weight GEMM zero-fills the final K tile.
 
 ## Variable-length inputs
 
@@ -77,6 +92,7 @@ Scatter computes the pooling gradients in FP32, then writes the projection
 gradients in the dtype of `x` for the Cube GEMMs. `d_ape` stays FP32.
 
 ```bash
+export PYTHONPATH=.
 python examples/ascend/compressor/run_compressor_bwd.py --no-bench
 python examples/ascend/compressor/run_compressor_bwd.py
 python -m pytest examples/ascend/compressor/test_compressor_bwd.py -q
@@ -102,8 +118,8 @@ make up the full 88-case matrix.
 | `stress` | 12 | `T=131072` with dense `N=1` and packed equal lengths at the largest aligned `N` for that ratio. C4 uses `N=4096` with 32 tokens per sequence. C128 uses `N=1024` with 128 tokens per sequence. |
 | `varlen` | 24 | Packed aligned and unaligned pairs, all with explicit `out_cu_seqlens`. The pairs hold `N,T,H,D,r,c` fixed and alternate lengths `L-1,L+1` in the unaligned case. Uses `T=8192,N=32` and `T=131072` at the same `N` as `stress`. |
 
-List the matrix on any machine with Python. From the repository root on the
-same Ascend device, run the full matrix and save the CSV.
+List the matrix on any machine with Python. From the repository root, with
+`PYTHONPATH=.`, run the full matrix on the Ascend device and save the CSV.
 
 ```bash
 bench=examples/ascend/compressor/benchmark_compressor_bwd.py

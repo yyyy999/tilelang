@@ -16,10 +16,7 @@ from __future__ import annotations
 
 import torch
 
-if __package__:
-    from .layout import normalize_layout, validate_segments, window_counts
-else:
-    from layout import normalize_layout, validate_segments, window_counts
+from examples.ascend.compressor.layout import normalize_layout, validate_segments, window_counts
 
 
 def compress_forward(x, wkv, wgate, ape, cmp_ratio, coff=1, seqused=None, start_pos=None, cu_seqlens=None, *, out_cu_seqlens=None):

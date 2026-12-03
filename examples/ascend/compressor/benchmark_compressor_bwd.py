@@ -95,12 +95,8 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
 
     from tilelang.profiler import do_bench
 
-    if __package__:
-        from .run_compressor_bwd import _resolve_cube_blocks, compressor_bwd
-        from .compressor_test_utils import make_inputs
-    else:
-        from run_compressor_bwd import _resolve_cube_blocks, compressor_bwd
-        from compressor_test_utils import make_inputs
+    from examples.ascend.compressor.compressor_bwd import compressor_bwd, resolve_cube_blocks
+    from examples.ascend.compressor.testing import make_inputs
 
     dtype = torch.bfloat16
     batch, seq = (1, case.tokens) if case.packed else (len(case.lengths), case.lengths[0])
@@ -113,7 +109,7 @@ def benchmark_case(case: Case, args: argparse.Namespace) -> dict:
     group_offsets = tuple(accumulate(case.group_counts, initial=0))
     if case.compact:
         out_cu = torch.tensor(group_offsets, device=x.device, dtype=torch.int32)
-    cube_blocks = _resolve_cube_blocks(x.device, args.cube_blocks)
+    cube_blocks = resolve_cube_blocks(x.device, args.cube_blocks)
     groups = group_offsets[-1]
     window = (groups, case.coff * case.ratio, case.head_dim)
     logits = torch.randn(window, device=x.device, dtype=torch.float32)

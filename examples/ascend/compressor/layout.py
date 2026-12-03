@@ -72,49 +72,6 @@ def window_counts(lengths, used, cmp_ratio, out_cu_seqlens):
     return counts
 
 
-def build_meta(lengths, used, starts, cmp_ratio, coff, device, *, counts=None):
-    """Build window routing followed by zero-only ranges for uncovered rows.
-
-    Window rows are (current, previous, APE base, active, clear low half).
-    Tail rows use the first and last columns for the start and row count.
-    """
-    if counts is None:
-        counts = [length // cmp_ratio for length in lengths]
-    groups = sum(counts)
-    cur = torch.empty(groups, dtype=torch.int32, device=device)
-    prev = torch.empty(groups, dtype=torch.int32, device=device)
-    ape = torch.empty(groups, dtype=torch.int32, device=device)
-    valid = torch.empty(groups, dtype=torch.int32, device=device)
-    zero_rows = torch.empty(groups, dtype=torch.int32, device=device)
-    tails = []
-    base = 0
-    offset = 0
-    for length, n_used, start, n_groups in zip(lengths, used, starts, counts, strict=True):
-        if n_groups:
-            n_valid = n_used // cmp_ratio
-            idx = torch.arange(n_groups, device=device, dtype=torch.int32)
-            slot = slice(offset, offset + n_groups)
-            is_valid = idx < n_valid
-            cur[slot] = base + idx * cmp_ratio
-            ape[slot] = start
-            valid[slot] = is_valid.to(torch.int32)
-            if coff == 2:
-                prev_token = base + (idx - 1) * cmp_ratio
-                prev[slot] = torch.where(is_valid & (idx > 0), prev_token, torch.full_like(prev_token, -1))
-                zero_rows[slot] = ((idx == n_valid - 1) & is_valid).to(torch.int32)
-            else:
-                prev[slot] = -1
-                zero_rows[slot] = 0
-        for token in range(base + n_groups * cmp_ratio, base + length, cmp_ratio):
-            tails.append((token, -1, 0, 0, min(cmp_ratio, base + length - token)))
-        base += length
-        offset += n_groups
-    meta = torch.stack((cur, prev, ape, valid, zero_rows), dim=1)
-    if tails:
-        meta = torch.cat((meta, torch.tensor(tails, device="cpu", dtype=torch.int32).to(device=device)), dim=0)
-    return meta
-
-
 def packed_meta_ranges(lengths, used, starts, counts, cmp_ratio, groups):
     """Plan window and tail ranges using the already validated sequence lengths.
 
