@@ -267,16 +267,39 @@ def compressor_bwd(
     gemm_tokens = tokens + pad
     d_kv = _pad_rows(d_new_kv, pad)
     d_score = _pad_rows(d_new_score, pad)
-    x_pad = _pad_rows(flat, pad)
     gemm_key = (gemm_tokens, hidden, compress_dim, dtype, cube_blocks)
-    if joint_cube:
+    # Limit this specialization to the dense C4 cases with measured padding overhead.
+    use_x_tail = (
+        pad != 0
+        and joint_cube
+        and dtype == "bfloat16"
+        and cube_blocks == 28
+        and x.shape == (1, 8196, hidden)
+        and hidden in (4096, 7168)
+        and cmp_ratio == 4
+        and coff == 2
+        and cu_seqlens is None
+        and out_cu_seqlens is None
+        and seqused is None
+        and start_pos is None
+    )
+    cube_x = flat if use_x_tail else _pad_rows(flat, pad)
+    if use_x_tail:
+        joint = _compile(
+            "joint_cube_x_tail",
+            (*gemm_key, tokens),
+            lambda: compressor_joint_cube(*gemm_key, x_tokens=tokens),
+            [5, 6, 7],
+        )
+        d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, cube_x)
+    elif joint_cube:
         joint = _compile("joint_cube", gemm_key, lambda: compressor_joint_cube(*gemm_key), [5, 6, 7])
-        d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, x_pad)
+        d_x, d_wkv, d_wgate = joint(d_kv, d_score, wkv, wgate, cube_x)
     else:
         dx = _compile("dx", gemm_key, lambda: compressor_dx(*gemm_key), -1)
         dw = _compile("dw", gemm_key, lambda: compressor_dw(*gemm_key), [3, 4])
         d_x = dx(d_kv, d_score, wkv, wgate)
-        d_wkv, d_wgate = dw(d_kv, d_score, x_pad)
+        d_wkv, d_wgate = dw(d_kv, d_score, cube_x)
     d_x = d_x[:tokens]
     if x.ndim == 3:
         d_x = d_x.view(x.shape)

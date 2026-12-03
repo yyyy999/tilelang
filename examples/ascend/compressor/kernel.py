@@ -373,7 +373,9 @@ def compressor_dx(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
 
 def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
     tile_m, tile_n = 128, 256
-    k_tiles = tokens // tile_k
+    # Skip reduction tiles containing only padding. The GM-to-L1 copy
+    # zero-fills the K tail in the final partial tile.
+    k_tiles = (tokens + tile_k - 1) // tile_k
     stages = 2 if k_tiles >= 2 else 0
     aswt_swizzle = _swizzle(compress_dim // tile_m, hidden // tile_n)
     uf_mid = 2
@@ -442,15 +444,18 @@ def compressor_dw(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
     return main
 
 
-def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES):
+def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_CORES, *, x_tokens=None):
     """Compute dX and both dW outputs with a joint per-core tile assignment."""
     if any(size < 256 or size % 256 for size in (tokens, hidden, compress_dim)):
         raise ValueError("joint Cube work requires T, H, and compress_dim to be positive multiples of 256")
     if cube_blocks <= 0:
         raise ValueError("cube_blocks must be positive")
+    x_tokens = tokens if x_tokens is None else x_tokens
+    if not tokens - 256 < x_tokens <= tokens:
+        raise ValueError("x_tokens must round up to the padded token extent")
     # A smaller L1 slice reduces fill time while retaining both K=64 L0 slots.
     tile_k = 128
-    dw_tile = _dw_tile(tokens, hidden, compress_dim, tile_k)
+    dw_tile = _dw_tile(x_tokens, hidden, compress_dim, tile_k)
     dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
     dx_count = (tokens // 256) * (hidden // 256)
     dw_count = (compress_dim // 128) * (hidden // 256)
@@ -469,7 +474,7 @@ def compressor_joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks=NUM_C
         d_score: T.Tensor((tokens, compress_dim), dtype),
         wkv: T.Tensor((compress_dim, hidden), dtype),
         wgate: T.Tensor((compress_dim, hidden), dtype),
-        x: T.Tensor((tokens, hidden), dtype),
+        x: T.Tensor((x_tokens, hidden), dtype),
         d_x: T.Tensor((tokens, hidden), dtype),
         d_wkv: T.Tensor((compress_dim, hidden), dtype),
         d_wgate: T.Tensor((compress_dim, hidden), dtype),

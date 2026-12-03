@@ -200,3 +200,10 @@ def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
     # Four dW tiles and two dX tiles on three blocks. One block skips dX,
     # and the other two reuse the same physical storage across phases.
     run_correctness(seq=512, hidden=256, head_dim=512, coff=1, cube_blocks=3, joint_cube=True)
+
+
+@tilelang.testing.requires_ascend
+def test_compressor_bwd_joint_cube_unpadded_x_tail():
+    from example_compressor_bwd import run_correctness
+
+    run_correctness(seq=8196, hidden=4096, cube_blocks=28, joint_cube=True, d_cmp_dtype=torch.float32)
