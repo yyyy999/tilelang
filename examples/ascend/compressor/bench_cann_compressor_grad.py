@@ -104,11 +104,11 @@ def load_backward():
         except ImportError as exc:
             errors.append(f"{module_name}: {exc}")
             continue
-        backward = getattr(module, "_compressor_backward", None)
-        if backward is None:
-            errors.append(f"{module_name}: module has no _compressor_backward")
+        builder = getattr(module, "compressor_op_builder", None)
+        if builder is None:
+            errors.append(f"{module_name}: module has no compressor_op_builder")
             continue
-        return backward
+        return builder
     joined = "\n  ".join(errors)
     raise SystemExit(
         "Cannot import CompressorGrad's PyTorch binding.\n"
@@ -172,10 +172,16 @@ def byte_count(case: Case) -> int:
     )
 
 
-def launch(backward, inputs, case: Case):
+def launch(builder, inputs, case: Case):
+    import torch
+
     x, wkv, wgate, d_cmp, softmax, kv = inputs
-    # pybind order: six tensors, three optional tensors, cmp_ratio, coff.
-    return backward(d_cmp, x, wkv, wgate, softmax, kv, None, None, None, case.ratio, case.coff)
+    op = builder.load()
+    # compressor_backward itself: six tensors, three optional tensors, then the two ints.
+    with torch.npu.device(x.device):
+        return op.compressor_backward(
+            d_cmp, x, wkv, wgate, softmax, kv, None, None, None, case.ratio, case.coff
+        )
 
 
 def event_times(backward, inputs, case: Case, warmup: int, repeat: int, do_flush: bool) -> list[float]:
