@@ -1,10 +1,11 @@
 """Single-launch device kernels for Compressor pooling backward.
 
 AIV expands routing metadata and produces the token gradients and FP32 APE
-partials. dX and dW share two L1 versions in counter mode, so the next K
-copy uses the idle slot while Cube reads the current one. On the dense
-aligned shape the scatter is one phased loop: AIV phase i+1 runs while Cube
-projects phase i, and the APE reduction runs while Cube finishes.
+partials. The weight-gradient K loop keeps two L1 versions and a
+cross-iteration stage offset, so each MMA overlaps the next K tile's copy.
+On the dense aligned shape the scatter is split into row phases: AIV phase
+i+1 runs while Cube projects phase i, and the APE reduction runs while Cube
+finishes the projection.
 """
 
 import tilelang.ascend.language as T
@@ -115,7 +116,7 @@ def _scatter(
     tail_steps = (meta_rows - num_groups + workers - 1) // workers
 
     @T.macro
-    def tile(d_cmp, score, kv, meta, d_new_kv, d_new_score, partial, bx, sid, group_lo, group_hi, accumulate_partial, zero_workspace):
+    def tile(d_cmp, score, kv, meta, d_new_kv, d_new_score, partial, bx, sid):
         score_ub = T.alloc_shared((window, d_tile), "float32")
         kv_ub = T.alloc_shared((window, d_tile), "float32")
         dz_ub = T.alloc_shared((window, d_tile), "float32")
@@ -336,7 +337,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     return tile
 
 
-def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
+def _dw_tile(tokens, hidden, compress_dim, dtype, tile_k=256):
     tile_m, tile_n = 128, 256
     # Skip reduction tiles containing only padding. The GM-to-L1 copy
     # zero-fills the K tail in the final partial tile.
@@ -347,14 +348,31 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
     uf_last = 3
 
     @T.macro
-    def tile(d_kv, d_score, x, d_wkv, d_wgate, kv_l1, score_l1, x_l1, res_kv, res_score, tile_idx):
+    def tile(d_kv, d_score, x, d_wkv, d_wgate, res_kv, res_score, tile_idx):
+        # These operands belong only to this K loop, so iteration mode can
+        # double-buffer them. The shared dX banks stay single-version.
+        kv_l1 = T.alloc_l1((tile_m, tile_k), dtype)
+        score_l1 = T.alloc_l1((tile_m, tile_k), dtype)
+        x_l1 = T.alloc_l1((tile_n, tile_k), dtype)
+        T.annotate_layout(
+            {
+                kv_l1: make_ascend_major_k_layout(kv_l1),
+                score_l1: make_ascend_major_k_layout(score_l1),
+                x_l1: make_ascend_major_k_layout(x_l1),
+            }
+        )
+        if stages:
+            T.annotate_buffer_versions(
+                {
+                    kv_l1: (2, "iteration"),
+                    score_l1: (2, "iteration"),
+                    x_l1: (2, "iteration"),
+                }
+            )
         m_tile, n_tile = aswt_swizzle(tile_idx)
         m0 = m_tile * tile_m
         n0 = n_tile * tile_n
-        # Flat K loop. Two L1 versions let the next copy reuse the idle slot
-        # while Cube reads the current one. enable_offset is omitted: these
-        # banks also feed dX, and counter mode requires one stage per owner.
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        for kt in T.Pipelined(k_tiles, num_stages=stages, annotations={"enable_offset": True} if stages else None):
             k0 = kt * tile_k
             T.copy(d_kv[k0 : k0 + tile_k, m0 : m0 + tile_m], kv_l1, transpose=True)
             T.copy(d_score[k0 : k0 + tile_k, m0 : m0 + tile_m], score_l1, transpose=True)
@@ -385,7 +403,7 @@ def _dw_tile(tokens, hidden, compress_dim, tile_k=256):
 def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
     # A smaller L1 slice reduces fill time while retaining both K=64 L0 slots.
     tile_k = 128
-    dw_tile = _dw_tile(x_tokens, hidden, compress_dim, tile_k)
+    dw_tile = _dw_tile(x_tokens, hidden, compress_dim, dtype, tile_k)
     dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
     dx_count = (tokens // 256) * (hidden // 256)
     dw_count = (compress_dim // 128) * (hidden // 256)
@@ -414,9 +432,9 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        # dX and dW are disjoint owners of the same banks. Counter mode
-        # ping-pongs each K loop; the accumulator stays single-version.
-        T.annotate_buffer_versions({lhs: (2, "counter"), rhs: (2, "counter"), accum: 1})
+        # Several loops reuse these banks, so they stay single-version.
+        # Double-buffering lives in the weight-gradient K loop.
+        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
 
         light_before = T.max(bx - heavy_blocks, 0)
         light_through = T.max(bx + 1 - heavy_blocks, 0)
@@ -429,7 +447,7 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
         # Fixpipe and MTE operations before the second phase reuses storage.
         T.ascend_pipe_barrier("PIPE_ALL")
         for dw_idx in T.Persistent([dw_count], cube_blocks, bx):
-            dw_tile(d_kv, d_score, x, d_wkv, d_wgate, lhs[0, :, :], lhs[1, :, :], rhs, accum[0, :, :], accum[1, :, :], dw_idx)
+            dw_tile(d_kv, d_score, x, d_wkv, d_wgate, accum[0, :, :], accum[1, :, :], dw_idx)
 
     return tile
 
@@ -449,7 +467,7 @@ def _projection_buffers(dtype, tile_k):
                 accum_wide: make_ascend_l0c_layout(accum_wide),
             }
         )
-        T.annotate_buffer_versions({lhs: (2, "counter"), rhs: (2, "counter"), accum: 1})
+        T.annotate_buffer_versions({lhs: 1, rhs: 1, accum: 1})
         return lhs, rhs, accum, lhs_wide, accum_wide
 
     return tile
@@ -509,11 +527,15 @@ def compressor_backward(
         phase_groups = groups // phases
         # coff=2 writes the previous group's low channels, so phase i also
         # consumes the first group of phase i+1. Later phases skip that group.
-        lookahead = 1 if coff == 2 else 0
-        scatter = _scatter(*scatter_args)
+        scatters = []
+        for phase in range(phases):
+            group_lo = phase * phase_groups + (1 if coff == 2 and phase else 0)
+            group_hi = groups if phase == phases - 1 else (phase + 1) * phase_groups + (1 if coff == 2 else 0)
+            scatters.append(_scatter(*scatter_args, group_lo, min(group_hi, groups), phase > 0, phase == 0))
+        phase_ids = tuple(range(phases))
         bind_bufs = _projection_buffers(dtype, 128)
         dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases)
-        dw_tile = _dw_tile(tokens, hidden, width, 128)
+        dw_tile = _dw_tile(tokens, hidden, width, dtype, 128)
         dw_count = (width // 128) * (hidden // 256)
     else:
         scatter = _scatter(*scatter_args)
@@ -567,34 +589,14 @@ def compressor_backward(
             scatter_now = (True if split_channels else sid == 0) and worker < worker_count
             if overlap:
                 lhs, rhs, accum, lhs_wide, accum_wide = bind_bufs()
-                # One device loop keeps a single copy of the Cube K body, so
-                # intra-core flags stay inside the hardware limit. AIV phase
-                # i+1 still runs beside AIC phase i. Flag ids alternate.
-                for phase in T.serial(phases):
-                    group_lo = phase * phase_groups + T.Select(phase > 0, lookahead, 0)
-                    group_hi = T.Select(phase == phases - 1, groups, (phase + 1) * phase_groups + lookahead)
+                # Python tuple: each phase is emitted in order. AIV phase i+1
+                # runs beside AIC phase i. Flag ids alternate and are consumed
+                # before they are reused.
+                for phase in phase_ids:
                     if scatter_now:
-                        scatter(
-                            d_cmp,
-                            softmax,
-                            kv,
-                            meta,
-                            d_kv,
-                            d_score,
-                            partial,
-                            worker,
-                            sid,
-                            group_lo,
-                            group_hi,
-                            phase > 0,
-                            phase == 0,
-                        )
-                    if phase % 2 == 0:
-                        _barrier(8)
-                        _publish(0, sid)
-                    else:
-                        _barrier(9)
-                        _publish(2, sid)
+                        scatters[phase](d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
+                    _barrier(8 if phase % 2 == 0 else 9)
+                    _publish(0 if phase % 2 == 0 else 2, sid)
                     T.ascend_pipe_barrier("PIPE_ALL")
                     if phase == phases - 1 and sid == 0 and worker < worker_count:
                         reduce_ape(partial, d_ape, worker)
@@ -607,9 +609,6 @@ def compressor_backward(
                         x,
                         d_wkv,
                         d_wgate,
-                        lhs[0, :, :],
-                        lhs[1, :, :],
-                        rhs,
                         accum[0, :, :],
                         accum[1, :, :],
                         dw_idx,
@@ -622,7 +621,7 @@ def compressor_backward(
                 # Dense groups derive their token offsets in scatter. All AIVs
                 # still join the barrier that hands the completed data to Cube.
                 if scatter_now:
-                    scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid, 0, groups, False, True)
+                    scatter(d_cmp, softmax, kv, meta, d_kv, d_score, partial, worker, sid)
                 _barrier(9)
                 with T.Task():
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 3 + sid)
