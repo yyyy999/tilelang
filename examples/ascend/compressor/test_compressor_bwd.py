@@ -6,9 +6,8 @@ import tilelang.testing
 from tvm import tirx
 
 from examples.ascend.compressor import compressor_bwd as compressor
-from examples.ascend.compressor.compressor_bwd import compressor_bwd
+from examples.ascend.compressor.compressor_bwd import compressor_bwd, packed_meta_ranges
 from examples.ascend.compressor.kernel import compressor_backward
-from examples.ascend.compressor.layout import packed_meta_ranges
 from examples.ascend.compressor.reference import backward_math, compress_forward
 from examples.ascend.compressor.testing import run_correctness
 

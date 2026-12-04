@@ -18,8 +18,7 @@ d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, c
 | Files | Purpose |
 | --- | --- |
 | [kernel.py](kernel.py) | Fused backward and zero-gradient kernels |
-| [compressor_bwd.py](compressor_bwd.py) | Host preparation and cached compilation |
-| [layout.py](layout.py) | Sequence layout and routing metadata shared with the reference |
+| [compressor_bwd.py](compressor_bwd.py) | Host entry point, sequence layout, routing metadata, and cached compilation |
 | [reference.py](reference.py) | PyTorch reference |
 | [testing.py](testing.py) | Input generation and correctness checks |
 | [run_compressor_bwd.py](run_compressor_bwd.py) | Correctness checks and the regression benchmark |
