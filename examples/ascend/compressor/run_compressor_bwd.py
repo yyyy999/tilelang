@@ -45,7 +45,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", action=argparse.BooleanOptionalAction, default=True, help="benchmark after correctness checks")
     parser.add_argument("--cube-blocks", type=int, help="override the detected AIC count for comparison runs")
-    parser.add_argument("--joint-cube", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     options = {"cube_blocks": args.cube_blocks}

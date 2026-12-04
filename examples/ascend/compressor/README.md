@@ -28,10 +28,12 @@ d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, c
 
 ## Device stages
 
-The four stages execute in one `T.MixedKernel` launch. AIV workers synchronize
-after routing and after scatter. Once scatter has published its workspace,
-AIV reduces APE while Cube computes the projection gradients. The host only
-provides the packed range table and allocates the workspaces.
+The four stages execute in one `T.MixedKernel` launch. AIV builds routing
+metadata for packed inputs and for dense inputs outside the aligned C4 path.
+Aligned C4 uses direct token indexing. When there are enough aligned rows,
+it overlaps the next scatter phase with the current dX phase. Both schedules
+use joint Cube for dX and dW, and read `x` at its true length. A separate AIV
+launch writes the four zero gradients when there are no windows.
 
 The mixed kernel uses an all-AIV barrier, so `cube_blocks` must be within the
 device's physical AIC count. Packed routing supports up to 8192 ranges.

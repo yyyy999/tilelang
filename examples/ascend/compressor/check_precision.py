@@ -31,7 +31,15 @@ CASES = (
     {"name": "flash-c128a-dense-t8192", "seq": 8192, "hidden": 4096, "head_dim": 512, "coff": 1, "ratio": 128},
     {"name": "flash-c4a-dense-t384", "seq": 384, "hidden": 4096, "head_dim": 512, "coff": 2, "ratio": 4},
     {"name": "flash-c4a-dense-t8196", "seq": 8196, "hidden": 4096, "head_dim": 512, "coff": 2, "ratio": 4},
-    {"name": "flash-c4a-packed-n4-equal", "lengths": (2048, 2048, 2048, 2048), "hidden": 4096, "head_dim": 512, "coff": 2, "ratio": 4, "packed": True},
+    {
+        "name": "flash-c4a-packed-n4-equal",
+        "lengths": (2048, 2048, 2048, 2048),
+        "hidden": 4096,
+        "head_dim": 512,
+        "coff": 2,
+        "ratio": 4,
+        "packed": True,
+    },
     {"name": "flash-c4a-packed-tail", "lengths": (3, 5), "hidden": 4096, "head_dim": 512, "coff": 2, "ratio": 4, "packed": True},
     {"name": "pro-c4a-dense-t8192", "seq": 8192, "hidden": 7168, "head_dim": 512, "coff": 2, "ratio": 4, "large": True},
     {"name": "flash-c4a-dense-t32768", "seq": 32768, "hidden": 4096, "head_dim": 512, "coff": 2, "ratio": 4, "large": True},
@@ -49,7 +57,6 @@ def check_output(actual: torch.Tensor, expect: torch.Tensor, data_type: str) -> 
         return {"passed": True, "fulfill": 100.0, "max_rel": 0.0, "bad": 0}
 
     real_bad = torch.isnan(real) | torch.isinf(real)
-    gold_bad = torch.isnan(gold) | torch.isinf(gold)
     both_bad = (torch.isnan(real) & torch.isnan(gold)) | (torch.isinf(real) & torch.isinf(gold))
     unmatched = int((real_bad & ~both_bad).sum())
     close = torch.isclose(real, gold, rtol=cfg["rtol"], atol=cfg["atol"], equal_nan=False) | both_bad
@@ -137,7 +144,11 @@ def main() -> None:
     unknown = selected - known
     if unknown:
         raise SystemExit(f"unknown case(s): {', '.join(sorted(unknown))}")
-    dtypes = (torch.bfloat16, torch.float32) if args.d_cmp_dtype == "both" else ((torch.float32,) if args.d_cmp_dtype == "float32" else (torch.bfloat16,))
+    dtypes = (
+        (torch.bfloat16, torch.float32)
+        if args.d_cmp_dtype == "both"
+        else ((torch.float32,) if args.d_cmp_dtype == "float32" else (torch.bfloat16,))
+    )
     ran = False
     failed = False
     for case in CASES:
@@ -147,7 +158,8 @@ def main() -> None:
             continue
         ran = True
         for dtype in dtypes:
-            failed = failed or not run_case(case, dtype, args.cube_blocks)
+            if not run_case(case, dtype, args.cube_blocks):
+                failed = True
     if not ran:
         raise SystemExit("no cases selected")
     raise SystemExit(1 if failed else 0)

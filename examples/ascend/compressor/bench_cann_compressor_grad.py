@@ -111,8 +111,7 @@ def load_backward():
         return backward
     joined = "\n  ".join(errors)
     raise SystemExit(
-        "Cannot import CompressorGrad's PyTorch binding.\n"
-        "Install the compressor torch extension, then retry. Tried:\n  " + joined
+        "Cannot import CompressorGrad's PyTorch binding.\nInstall the compressor torch extension, then retry. Tried:\n  " + joined
     )
 
 
@@ -242,9 +241,7 @@ def parse_op_summary(root: Path, repeat: int) -> dict:
 
     def relevant(name: str) -> bool:
         lowered = name.lower()
-        if "flush" in lowered or "l2cache" in lowered:
-            return False
-        return True
+        return "flush" not in lowered and "l2cache" not in lowered
 
     kept = [(name, duration, start) for name, duration, start in rows if relevant(name)]
     compressor = [item for item in kept if "compressor" in item[0].lower()]
@@ -253,10 +250,7 @@ def parse_op_summary(root: Path, repeat: int) -> dict:
     by_name: dict[str, list[float]] = {}
     for name, duration, _start in chosen:
         by_name.setdefault(name, []).append(duration)
-    kernels = [
-        {"name": name, "count": len(values), "mean_us": statistics.fmean(values)}
-        for name, values in sorted(by_name.items())
-    ]
+    kernels = [{"name": name, "count": len(values), "mean_us": statistics.fmean(values)} for name, values in sorted(by_name.items())]
     compressor_sum = sum(item["mean_us"] * item["count"] for item in kernels) / repeat if kernels else None
 
     span = None
@@ -444,7 +438,7 @@ def main() -> None:
             parser.error(f"{case.name}: T={case.tokens} is not divisible by cmp_ratio={case.ratio}")
 
     import torch
-    import torch_npu
+    import torch_npu  # noqa: F401 (registers the torch.npu backend)
 
     torch.npu.set_device(args.device)
     if not args.no_l2_flush:

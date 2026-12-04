@@ -19,13 +19,13 @@ DENSE_META_GROUP_TILE = 32
 PACKED_META_MAX_RANGES = 8192
 
 
-def select_d_tile(window, cmp_ratio, coff, head_dim):
+def _select_d_tile(window, head_dim):
     """Largest head-dim tile whose softmax window fits in one UB."""
     budget = 200 * 1024
     tile = 256 if head_dim % 256 == 0 else 128
     while tile >= 32:
         # score, kv and dZ stay in fp32; dKv/dZ are also stored as the GEMM dtype.
-        fp32_bytes = (3 * window + coff * cmp_ratio) * tile * 4
+        fp32_bytes = 4 * window * tile * 4
         bf_bytes = 2 * window * tile * 2
         if head_dim % tile == 0 and fp32_bytes + bf_bytes <= budget:
             return tile
@@ -99,8 +99,7 @@ def _scatter(
     split_channels,
     group_lo=0,
     group_hi=None,
-    accumulate_partial=False,
-    zero_workspace=True,
+    first_phase=True,
 ):
     window = coff * cmp_ratio
     compress_dim = coff * head_dim
@@ -109,7 +108,7 @@ def _scatter(
         raise ValueError("token and metadata counts must cover all saved windows")
     if group_hi is None:
         group_hi = num_groups
-    d_tile = select_d_tile(window, cmp_ratio, coff, head_dim)
+    d_tile = _select_d_tile(window, head_dim)
     d_tiles = head_dim // d_tile
     if split_channels and (not dense or tokens != padded_tokens or d_tiles != 2 or coff != 2):
         raise ValueError("two-AIV scatter needs aligned dense overlap with two channel tiles")
@@ -133,7 +132,7 @@ def _scatter(
         if coff == 2:
             ape_hi = T.alloc_shared((cmp_ratio, d_tile), "float32")
 
-        if zero_workspace:
+        if first_phase:
             zero_row = T.alloc_shared((compress_dim,), dtype)
             T.clear(zero_row)
             for step in T.serial((padded_tokens - tokens + workers - 1) // workers):
@@ -227,7 +226,7 @@ def _scatter(
                                 for row in T.serial(cmp_ratio):
                                     T.copy(dk_bf[row * 2, 0:d_tile], d_new_kv[prev + row, d0 : d0 + d_tile])
                                     T.copy(dz_bf[row * 2, 0:d_tile], d_new_score[prev + row, d0 : d0 + d_tile])
-            if accumulate_partial:
+            if not first_phase:
                 prev_lo = T.alloc_shared((cmp_ratio, d_tile), "float32")
                 T.copy(partial[bx, 0:cmp_ratio, d0 : d0 + d_tile], prev_lo)
                 for row in T.serial(cmp_ratio):
@@ -236,7 +235,7 @@ def _scatter(
                             ape_lo[row, col] = ape_lo[row, col] + prev_lo[row, col]
             T.copy(ape_lo, partial[bx, 0:cmp_ratio, d0 : d0 + d_tile])
             if coff == 2:
-                if accumulate_partial:
+                if not first_phase:
                     prev_hi = T.alloc_shared((cmp_ratio, d_tile), "float32")
                     T.copy(partial[bx, 0:cmp_ratio, head_dim + d0 : head_dim + d0 + d_tile], prev_hi)
                     for row in T.serial(cmp_ratio):
@@ -297,7 +296,6 @@ def _swizzle(m_tiles, n_tiles):
 def _dx_tile(tokens, hidden, compress_dim, tile_k):
     tile_m = tile_n = 256
     k_tiles = compress_dim // tile_k
-    stages = 2 if k_tiles >= 2 else 0
     aswt_swizzle = _swizzle(tokens // tile_m, hidden // tile_n)
     uf_mid = 2
     uf_last = 3
@@ -305,7 +303,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     @T.macro
     def tile(d_kv, d_score, wkv, wgate, d_x, a_l1, b_l1, res, tile_idx):
         m_tile, n_tile = aswt_swizzle(tile_idx)
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        for kt in T.Pipelined(k_tiles, num_stages=2):
             T.copy(
                 d_kv[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -318,7 +316,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
             )
             # Wait for the previous tile's Fixpipe before reusing res.
             T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=kt == 0, unit_flag_ctrl=uf_mid)
-        for kt in T.Pipelined(k_tiles, num_stages=stages):
+        for kt in T.Pipelined(k_tiles, num_stages=2):
             T.copy(
                 d_score[m_tile * tile_m : (m_tile + 1) * tile_m, kt * tile_k : (kt + 1) * tile_k],
                 a_l1,
@@ -341,7 +339,7 @@ def _dx_tile(tokens, hidden, compress_dim, tile_k):
     return tile
 
 
-def _dw_tile(tokens, hidden, compress_dim, dtype, tile_k=256):
+def _dw_tile(tokens, hidden, compress_dim, dtype, tile_k):
     tile_m, tile_n = 128, 256
     # Skip reduction tiles containing only padding. The GM-to-L1 copy
     # zero-fills the K tail in the final partial tile.
@@ -354,7 +352,7 @@ def _dw_tile(tokens, hidden, compress_dim, dtype, tile_k=256):
     @T.macro
     def tile(d_kv, d_score, x, d_wkv, d_wgate, res_kv, res_score, tile_idx):
         # These operands belong only to this K loop, so iteration mode can
-        # double-buffer them. The shared dX banks stay single-version.
+        # double-buffer them independently from dX's counter-mode banks.
         kv_l1 = T.alloc_l1((tile_m, tile_k), dtype)
         score_l1 = T.alloc_l1((tile_m, tile_k), dtype)
         x_l1 = T.alloc_l1((tile_n, tile_k), dtype)
@@ -409,6 +407,7 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
     tile_k = 128
     dw_tile = _dw_tile(x_tokens, hidden, compress_dim, dtype, tile_k)
     dx_tile = _dx_tile(tokens, hidden, compress_dim, tile_k)
+    bind_bufs = _projection_buffers(dtype, tile_k)
     dx_count = (tokens // 256) * (hidden // 256)
     dw_count = (compress_dim // 128) * (hidden // 256)
     heavy_blocks = dw_count % cube_blocks
@@ -422,25 +421,7 @@ def _joint_cube(tokens, hidden, compress_dim, dtype, cube_blocks, x_tokens):
 
     @T.macro
     def tile(d_kv, d_score, wkv, wgate, x, d_x, d_wkv, d_wgate, bx):
-        lhs = T.alloc_l1((2, 128, tile_k), dtype)
-        rhs = T.alloc_l1((256, tile_k), dtype)
-        accum = T.alloc_l0c((2, 128, 256), "float32")
-        # dX overwrites the full bank using a 256-row layout. After the
-        # phase barrier, dW overwrites the same bank as two 128-row tiles.
-        lhs_wide = T.reshape(lhs, (256, tile_k))
-        accum_wide = T.reshape(accum, (256, 256))
-        T.annotate_layout(
-            {
-                lhs: make_ascend_major_k_layout(lhs),
-                lhs_wide: make_ascend_major_k_layout(lhs_wide),
-                accum_wide: make_ascend_l0c_layout(accum_wide),
-            }
-        )
-        # The unrolled phases and the two projection K loops all write these
-        # banks. Counter mode ping-pongs them without a stage offset, which
-        # keeps every access in an owner at one stage. The accumulator stays
-        # single-version because the K reduction reuses one L0C tile.
-        T.annotate_buffer_versions({lhs: (2, "counter"), rhs: (2, "counter"), accum: 1})
+        lhs, rhs, accum, lhs_wide, accum_wide = bind_bufs()
 
         light_before = T.max(bx - heavy_blocks, 0)
         light_through = T.max(bx + 1 - heavy_blocks, 0)
@@ -464,6 +445,8 @@ def _projection_buffers(dtype, tile_k):
         lhs = T.alloc_l1((2, 128, tile_k), dtype)
         rhs = T.alloc_l1((256, tile_k), dtype)
         accum = T.alloc_l0c((2, 128, 256), "float32")
+        # dX uses the wide views. dW reuses the accumulator as two tiles
+        # after the barrier. Both dX K loops use the same versioned L1 banks.
         lhs_wide = T.reshape(lhs, (256, tile_k))
         accum_wide = T.reshape(accum, (256, 256))
         T.annotate_layout(
@@ -503,13 +486,17 @@ def _dx_phase(tokens, hidden, compress_dim, tile_k, cube_blocks, phases, balance
     return tile
 
 
-def compressor_backward(
-    tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtype, groups, meta_rows, num_ranges, cube_blocks, split_channels=False
-):
+def compressor_backward(tokens, hidden, head_dim, ratio, coff, dtype, d_cmp_dtype, groups, meta_rows, num_ranges, cube_blocks):
     """Route, scatter, reduce APE and compute projection gradients in one launch."""
     width = coff * head_dim
     padded = (tokens + 255) // 256 * 256
     dense = num_ranges == 0
+    split_channels = (
+        dense
+        and dtype == "bfloat16"
+        and d_cmp_dtype == "float32"
+        and (tokens, hidden, head_dim, ratio, coff, cube_blocks) == (8192, 4096, 512, 4, 2, 28)
+    )
     route_tiles = (meta_rows + DENSE_META_GROUP_TILE - 1) // DENSE_META_GROUP_TILE
     meta_padded = 1 if dense else route_tiles * DENSE_META_GROUP_TILE
     ranges_padded = max(1, (num_ranges + 7) // 8 * 8)
@@ -523,7 +510,7 @@ def compressor_backward(
     # Cube work of phase i covers the AIV scatter of phase i+1.
     m_tiles = tokens // 256 if tokens % 256 == 0 else 0
     phases = 4 if m_tiles % 16 == 0 else 2
-    phase_tiles = m_tiles * (hidden // 256) // phases if hidden % 256 == 0 and phases else 0
+    phase_tiles = m_tiles * (hidden // 256) // phases if hidden % 256 == 0 else 0
     overlap = (
         dense
         and tokens == padded
@@ -545,11 +532,10 @@ def compressor_backward(
         for phase in range(phases):
             group_lo = phase * phase_groups + (1 if coff == 2 and phase else 0)
             group_hi = groups if phase == phases - 1 else (phase + 1) * phase_groups + (1 if coff == 2 else 0)
-            scatters.append(_scatter(*scatter_args, group_lo, min(group_hi, groups), phase > 0, phase == 0))
+            scatters.append(_scatter(*scatter_args, group_lo, min(group_hi, groups), first_phase=phase == 0))
         phase_ids = tuple(range(phases))
         bind_bufs = _projection_buffers(dtype, 128)
-        balance_tails = split_channels and (tokens, hidden, width, cube_blocks, phases) == (8192, 4096, 1024, 28, 4)
-        dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases, balance_tails)
+        dx_phase = _dx_phase(padded, hidden, width, 128, cube_blocks, phases, balance_tails=split_channels)
         dw_tile = _dw_tile(tokens, hidden, width, dtype, 128)
         dw_count = (width // 128) * (hidden // 256)
     else:

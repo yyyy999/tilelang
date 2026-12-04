@@ -140,10 +140,10 @@ def test_compressor_bwd_rejects_projection_width_unsupported_by_joint_cube():
 
 
 @pytest.mark.parametrize(
-    "tokens, hidden, head_dim, meta_shape, split_channels",
-    [(128, 256, 128, (1, 5), False), (132, 256, 128, (64, 5), False), (8192, 4096, 512, (1, 5), True)],
+    "tokens, hidden, head_dim, meta_shape",
+    [(128, 256, 128, (1, 5)), (132, 256, 128, (64, 5)), (8192, 4096, 512, (1, 5))],
 )
-def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, hidden, head_dim, meta_shape, split_channels):
+def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, hidden, head_dim, meta_shape):
     x = torch.empty((1, tokens, hidden), dtype=torch.bfloat16)
     weight = torch.empty((2 * head_dim, hidden), dtype=x.dtype)
     dc = torch.empty((tokens // 4, head_dim), dtype=torch.float32)
@@ -153,7 +153,7 @@ def test_fused_entry_launches_once_with_unpadded_x(monkeypatch, tokens, hidden, 
 
     def compile_stub(token_count, hidden_size, head_size, ratio, coff, *args):
         assert (token_count, hidden_size, head_size, ratio, coff) == (tokens, hidden, head_dim, 4, 2)
-        assert args[-1] is split_channels
+        assert args[-1] == 28
 
         def launch(device_x, *inputs):
             launches.append(device_x.shape)
