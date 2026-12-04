@@ -5,7 +5,7 @@ process; do not use tilelang.profiler.do_bench.
 
 After msprof, fill the table locally with --latency-us or --fill (no NPU needed):
 
-  python -m examples.ascend.hy4_mla.bench_msprof --shape-idx 6 --latency-us 1234.5 --aic 28
+  python -m examples.ascend.hy4_mla.bench_msprof --shape-idx 4 --latency-us 1234.5 --aic 28
   python -m examples.ascend.hy4_mla.bench_msprof --fill results.txt --aic 28
 """
 
@@ -13,17 +13,23 @@ import argparse
 import json
 from pathlib import Path
 
-# (nq, nk, topk). TopK must be a positive multiple of 64.
+# (nq, nk, topk).
+# 0-7: fixed TopK=2048, sweep nq/nk (parallelism + gather).
+# 8-10: fixed nq=2048, nk=131072, sweep TopK.
 SHAPES = [
-    (64, 256, 128),
-    (128, 512, 256),
-    (256, 1024, 512),
-    (512, 2048, 1024),
-    (1024, 2048, 2048),
-    (2048, 4096, 2048),
-    (4096, 4096, 2048),  # README peak case
-    (4096, 4096, 640),
-    (4096, 4096, 128),
+    # S1-S8
+    (128, 8192, 2048),
+    (512, 32768, 2048),
+    (1024, 32768, 2048),
+    (2048, 65536, 2048),
+    (4096, 131072, 2048),
+    (8192, 131072, 2048),
+    (16384, 131072, 2048),
+    (32768, 131072, 2048),
+    # TopK sweep
+    (2048, 131072, 512),
+    (2048, 131072, 1024),
+    (2048, 131072, 2048),
 ]
 
 HEADS = 64
