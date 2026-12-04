@@ -20,7 +20,7 @@ d_x, d_wkv, d_wgate, d_ape = compressor_bwd(x, wkv, wgate, d_cmp, softmax, kv, c
 | [kernel.py](kernel.py) | Fused backward and zero-gradient kernels |
 | [compressor_bwd.py](compressor_bwd.py) | Host entry point, sequence layout, routing metadata, and cached compilation |
 | [reference.py](reference.py) | PyTorch reference |
-| [testing.py](testing.py) | Input generation and correctness checks |
+| [testing.py](testing.py) | Shared input generation |
 | [run_compressor_bwd.py](run_compressor_bwd.py) | Correctness checks and the regression benchmark |
 | [benchmark_compressor_bwd.py](benchmark_compressor_bwd.py) | Shape and layout performance matrix |
 | [test_compressor_bwd.py](test_compressor_bwd.py) | Regression tests |
@@ -97,6 +97,17 @@ export PYTHONPATH=.
 python examples/ascend/compressor/run_compressor_bwd.py --no-bench
 python examples/ascend/compressor/run_compressor_bwd.py
 python -m pytest examples/ascend/compressor/test_compressor_bwd.py -q
+```
+
+The device tests share the precision check in `test_compressor_bwd.py`.
+At least 99.5% of elements must pass the dtype-specific comparison.
+The tests check that unused token gradients are zero and that repeated
+launches return the same four gradients. Use `-s` to see per-output metrics.
+
+```bash
+test_file=examples/ascend/compressor/test_compressor_bwd.py
+python -m pytest "$test_file" -q -s -k 'flash-c4a-dense-t8192 and fp32_d_cmp'
+TILELANG_COMPRESSOR_LARGE_TESTS=1 python -m pytest "$test_file" -q -s -k compressor_bwd_precision
 ```
 
 The joint Cube schedule requires `coff * D` to be a multiple of 256.

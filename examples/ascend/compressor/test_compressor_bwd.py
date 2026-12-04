@@ -1,5 +1,8 @@
 """Compressor backward: reference autograd check and Ascend kernel checks."""
 
+import os
+from itertools import accumulate
+
 import pytest
 import torch
 import tilelang.testing
@@ -8,8 +11,122 @@ from tvm import tirx
 from examples.ascend.compressor import compressor_bwd as compressor
 from examples.ascend.compressor.compressor_bwd import compressor_bwd, packed_meta_ranges
 from examples.ascend.compressor.kernel import compressor_backward
-from examples.ascend.compressor.reference import backward_math, compress_forward
-from examples.ascend.compressor.testing import run_correctness
+from examples.ascend.compressor.reference import backward_math, backward_rounded, compress_forward
+from examples.ascend.compressor.testing import make_inputs
+
+
+# The BF16 and FP32 gates follow the ops-transformer comparison. FP16 keeps
+# the tolerances from the existing FP16 coverage while using the same verdict.
+_TOLERANCES = {
+    torch.bfloat16: (0.0078125, 0.0001),
+    torch.float16: (0.02, 0.02),
+    torch.float32: (0.005, 0.000025),
+}
+_OUTPUTS = ("d_x", "d_wkv", "d_wgate", "d_ape")
+
+
+def _check_output(actual, expected):
+    """Report the fraction close, the worst failing finite error and nonfinite mismatches."""
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype, (
+        f"actual {tuple(actual.shape)} {actual.dtype}, expected {tuple(expected.shape)} {expected.dtype}"
+    )
+    rtol, atol = _TOLERANCES[expected.dtype]
+    total = actual.numel()
+    if total == 0:
+        return True, "fulfill=100.000000% max_rel=0 bad=0"
+
+    count, bad, max_rel = 0, 0, 0.0
+    # Bound the temporary FP32 tensors for the large d_x cases.
+    for a, e in zip(actual.reshape(-1).split(1 << 20), expected.reshape(-1).split(1 << 20), strict=True):
+        a, e = a.float(), e.float()
+        close = torch.isclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        count += int(close.sum())
+        finite = torch.isfinite(a) & torch.isfinite(e)
+        err = ~close
+        bad += int((err & ~finite).sum())
+        failing = err & finite
+        if failing.any():
+            a, e = a[failing], e[failing]
+            scale = torch.maximum(a.abs(), e.abs()).clamp_min((2**-14) / 0.005)
+            max_rel = max(max_rel, float(((a - e).abs() / (scale + 1e-9)).max()))
+
+    fulfill = count / total * 100.0
+    return bad == 0 and fulfill >= 99.5 and max_rel < 10.0, f"fulfill={fulfill:.6f}% max_rel={max_rel:.6g} bad={bad}"
+
+
+def test_precision_gate():
+    expected = torch.ones(200, dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[0] = 2
+    assert _check_output(actual, expected)[0]  # Exactly 99.5% close.
+    actual[1] = 2
+    assert not _check_output(actual, expected)[0]
+    actual[0] = 1
+    expected[1] = float("inf")
+    assert not _check_output(actual, expected)[0]
+    actual[1] = -float("inf")
+    assert not _check_output(actual, expected)[0]
+
+
+def run_correctness(
+    batch=1,
+    seq=128,
+    hidden=512,
+    head_dim=128,
+    cmp_ratio=4,
+    coff=2,
+    dtype=torch.bfloat16,
+    seqused=None,
+    start_pos=None,
+    packed=False,
+    *,
+    lengths=None,
+    compact=False,
+    d_cmp_dtype=None,
+    cube_blocks=None,
+):
+    if lengths is None:
+        lengths = [seq] * batch
+    else:
+        batch, seq, packed = 1, sum(lengths), True
+    x, wkv, wgate, ape = make_inputs(batch, seq, hidden, head_dim, cmp_ratio, coff, dtype)
+    cu = None
+    if packed:
+        x = x.reshape(batch * seq, hidden)
+        cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32)
+    used = lengths if seqused is None else [int(value) for value in seqused]
+    out_cu = None
+    if compact:
+        out_cu = torch.tensor(list(accumulate((n // cmp_ratio for n in used), initial=0)), dtype=torch.int32)
+    metadata = dict(seqused=seqused, start_pos=start_pos, cu_seqlens=cu, out_cu_seqlens=out_cu)
+    _, softmax, kv = compress_forward(x, wkv, wgate, ape, cmp_ratio, coff, **metadata)
+    groups = softmax.shape[0]
+    d_cmp = torch.randn(groups, head_dim, dtype=dtype if d_cmp_dtype is None else d_cmp_dtype)
+    expected = backward_rounded(x, wkv, wgate, d_cmp, softmax, kv, cmp_ratio, coff, **metadata)
+    npu_inputs = tuple(tensor.npu() for tensor in (x, wkv, wgate, d_cmp, softmax, kv))
+    npu_metadata = {name: torch.as_tensor(value, dtype=torch.int32).npu() for name, value in metadata.items() if value is not None}
+    options = dict(cmp_ratio=cmp_ratio, coff=coff, cube_blocks=cube_blocks)
+    actual = tuple(out.cpu() for out in compressor_bwd(*npu_inputs, **options, **npu_metadata))
+    replay = compressor_bwd(*npu_inputs, **options, **npu_metadata)
+
+    print(f"compressor_bwd ({dtype}, d_cmp={d_cmp.dtype}, c={coff}, r={cmp_ratio}, H={hidden}, D={head_dim}, T={sum(lengths)}, M={groups})")
+    failures = []
+    for name, got, ref, again in zip(_OUTPUTS, actual, expected, replay, strict=True):
+        passed, report = _check_output(got, ref)
+        print(f"  {name:7} {report} {'Pass' if passed else 'Failed'}")
+        if not passed:
+            failures.append(f"{name}: {report}")
+        if not torch.equal(got, again.cpu()):
+            failures.append(f"{name}: replay differs")
+
+    offset = 0
+    rows = actual[0].reshape(-1, hidden)
+    for segment, (length, n_used) in enumerate(zip(lengths, used, strict=True)):
+        covered = n_used // cmp_ratio * cmp_ratio
+        if torch.count_nonzero(rows[offset + covered : offset + length]):
+            failures.append(f"d_x: nonzero token gradient outside complete windows in segment {segment}")
+        offset += length
+    assert not failures, "\n".join(failures)
 
 
 def _autograd_case(x, wkv, wgate, ape, cmp_ratio, coff, seqused=None, start_pos=None, cu_seqlens=None, *, out_cu_seqlens=None):
@@ -258,3 +375,30 @@ def test_compressor_bwd_joint_cube_reuses_l0c_between_phases():
 @tilelang.testing.requires_ascend
 def test_compressor_bwd_joint_cube_unpadded_x_tail():
     run_correctness(seq=8196, hidden=4096, cube_blocks=28, d_cmp_dtype=torch.float32)
+
+
+_LARGE_PRECISION = pytest.mark.skipif(
+    os.environ.get("TILELANG_COMPRESSOR_LARGE_TESTS") != "1",
+    reason="set TILELANG_COMPRESSOR_LARGE_TESTS=1 to include large precision cases",
+)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("d_cmp_dtype", [torch.bfloat16, torch.float32], ids=["bf16_d_cmp", "fp32_d_cmp"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(dict(seq=8192, head_dim=512), id="flash-c4a-dense-t8192"),
+        pytest.param(dict(seq=8192), id="flash-c4li-dense-t8192"),
+        pytest.param(dict(seq=8192, head_dim=512, cmp_ratio=128, coff=1), id="flash-c128a-dense-t8192"),
+        pytest.param(dict(seq=384, head_dim=512), id="flash-c4a-dense-t384"),
+        pytest.param(dict(seq=8196, head_dim=512), id="flash-c4a-dense-t8196"),
+        pytest.param(dict(lengths=(2048, 2048, 2048, 2048), head_dim=512), id="flash-c4a-packed-n4-equal"),
+        pytest.param(dict(lengths=(3, 5), head_dim=512), id="flash-c4a-packed-tail"),
+        pytest.param(dict(seq=8192, hidden=7168, head_dim=512), id="pro-c4a-dense-t8192", marks=_LARGE_PRECISION),
+        pytest.param(dict(seq=32768, head_dim=512), id="flash-c4a-dense-t32768", marks=_LARGE_PRECISION),
+    ],
+)
+def test_compressor_bwd_precision(case, d_cmp_dtype):
+    options = dict(hidden=4096, cube_blocks=28) | case
+    run_correctness(**options, d_cmp_dtype=d_cmp_dtype)

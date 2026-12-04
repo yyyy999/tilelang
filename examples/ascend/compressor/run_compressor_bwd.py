@@ -7,7 +7,7 @@ import argparse
 import torch
 
 from examples.ascend.compressor.compressor_bwd import compressor_bwd, resolve_cube_blocks
-from examples.ascend.compressor.testing import make_inputs, run_correctness
+from examples.ascend.compressor.testing import make_inputs
 
 
 def run_regression_perf(batch=1, seq=8192, hidden=4096, head_dim=512, cmp_ratio=4, coff=2, *, cube_blocks=None):
@@ -46,6 +46,8 @@ def main():
     parser.add_argument("--bench", action=argparse.BooleanOptionalAction, default=True, help="benchmark after correctness checks")
     parser.add_argument("--cube-blocks", type=int, help="override the detected AIC count for comparison runs")
     args = parser.parse_args()
+
+    from examples.ascend.compressor.test_compressor_bwd import run_correctness
 
     options = {"cube_blocks": args.cube_blocks}
     run_correctness(**options)

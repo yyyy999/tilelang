@@ -72,7 +72,7 @@ dense 只在 C4A、C4Li 且 `S % 128 == 0` 时成立。`S % 4096 == 0` 为 4 个
 
 | 维度 | 要求 |
 | --- | --- |
-| 正确性 | 与 `reference.py` 的 `backward_rounded` 比较，门槛与 ops-transformer `compressor_grad` 相同。`d_x`、`d_wkv`、`d_wgate` 按 BF16：`rtol=0.0078125`、`atol=0.0001`。`d_ape` 按 FP32：`rtol=0.005`、`atol=0.000025`。至少 99.5% 的元素通过 `isclose`；未通过的点归一化相对误差必须小于 10；对不上的 NaN 或 Inf 判失败。未参加完整窗口的 `d_x` 为精确 0。同一输入再跑一次，四个输出逐元素相同。入口是 `check_precision.py` |
+| 正确性 | 与 `reference.py` 的 `backward_rounded` 比较，门槛与 ops-transformer `compressor_grad` 相同。`d_x`、`d_wkv`、`d_wgate` 按 BF16：`rtol=0.0078125`、`atol=0.0001`。`d_ape` 按 FP32：`rtol=0.005`、`atol=0.000025`。至少 99.5% 的元素通过 `isclose`；未通过的点归一化相对误差必须小于 10；对不上的 NaN 或 Inf 判失败。未参加完整窗口的 `d_x` 为精确 0。同一输入再跑一次，四个输出逐元素相同。入口是 `test_compressor_bwd.py` |
 | 形状与类型 | 与第 3.2 节一致。`M=0` 返回四路全零 |
 | 契约范围 | 验收第 3 节的三组场景、packed 调用、dense 单序列，以及 FP32 `d_cmp`。`seqused`、`start_pos`、FP16 不作为通过条件 |
 | 性能 | 用 msprof。`FLOPs = 8 * T * c * D * H`，`TFLOPS = FLOPs / (msprof_us * 1e6)`，28 AIC 时 `MFU = 100 * TFLOPS / 378`。packed 与 dense 分开记录。FP32 `d_cmp` 测完后再写基线 |
