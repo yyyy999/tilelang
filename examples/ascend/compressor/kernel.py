@@ -650,6 +650,50 @@ def pool_direct(cfg):
     return pool_kernel
 
 
+@T.macro
+def _quantize_fp32(row, scratch):
+    """Round a FP32 row through BF16 using vector conversion, not a scalar cast."""
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        chunks = row.shape[0] // 64
+        for chunk in T.serial(chunks):
+            values = T.simd.vld(row[chunk * 64])
+            T.simd.vsts(scratch[chunk * 64], T.simd.vcvt(values, "bfloat16"), mask, dist="PK_B32")
+        T.simd.mem_bar("VST_VLD")
+        for chunk in T.serial(chunks):
+            values = T.simd.vcvt(T.simd.vld(scratch[chunk * 64], "UNPK_B16"), "float32")
+            T.simd.vsts(row[chunk * 64], values, mask)
+
+
+@T.macro
+def _rms_norm_fp32(row, weight, acc, eps):
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        total = T.simd.vdup(0.0, "float32")
+        chunks = row.shape[0] // 64
+        for chunk in T.serial(chunks):
+            values = T.simd.vld(row[chunk * 64])
+            total = T.simd.vadd(total, T.simd.vmul(values, values, mask), mask)
+        T.simd.vsts(acc[0], T.simd.vcadd(total, mask), T.simd.pset(1), dist="ONEPT_B32")
+    inv = T.rsqrt(acc[0] / row.shape[0] + eps)
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        scale = T.simd.vdup(inv, "float32")
+        for chunk in T.serial(row.shape[0] // 64):
+            values = T.simd.vld(row[chunk * 64])
+            weights = T.simd.vld(weight[chunk * 64])
+            T.simd.vsts(row[chunk * 64], T.simd.vmul(T.simd.vmul(values, scale, mask), weights, mask), mask)
+
+
+@T.macro
+def _store_bf16(row, dst):
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        for chunk in T.serial(row.shape[0] // 64):
+            values = T.simd.vld(row[chunk * 64])
+            T.simd.vsts(dst[chunk * 64], T.simd.vcvt(values, "bfloat16"), mask, dist="PK_B32")
+
+
 def postprocess(cfg):
     """Normalize pooled rows and the high half of the projection.
 
@@ -681,28 +725,16 @@ def postprocess(cfg):
                     task = it * blocks + bx
                     if task < nt:
                         T.copy(Qkv[task, dim:], row)
-                        for i in T.serial(dim):
-                            rounded[i] = T.cast(row[i], "bfloat16")
-                            row[i] = T.cast(rounded[i], "float32")
-                        acc[0] = 0
-                        for i in T.serial(dim):
-                            acc[0] = acc[0] + row[i] * row[i]
-                        inv = T.rsqrt(acc[0] / dim + eps)
-                        for i in T.serial(dim):
-                            rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                        _quantize_fp32(row, rounded)
+                        _rms_norm_fp32(row, Weight, acc, eps)
+                        _store_bf16(row, rounded)
                         T.copy(rounded, Raw[task, :])
                     if task < capacity:
                         if task < OutCu[ns]:
                             T.copy(Cmp[task, :], row)
-                            for i in T.serial(dim):
-                                rounded[i] = T.cast(row[i], "bfloat16")
-                                row[i] = T.cast(rounded[i], "float32")
-                            acc[0] = 0
-                            for i in T.serial(dim):
-                                acc[0] = acc[0] + row[i] * row[i]
-                            inv = T.rsqrt(acc[0] / dim + eps)
-                            for i in T.serial(dim):
-                                rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                            _quantize_fp32(row, rounded)
+                            _rms_norm_fp32(row, Weight, acc, eps)
+                            _store_bf16(row, rounded)
                             T.copy(rounded, Y[task, :])
 
         return norm_kernel
@@ -729,15 +761,9 @@ def postprocess(cfg):
                 task = it * blocks + bx
                 if task < nt:
                     T.copy(Qkv[task, dim:], row)
-                    for i in T.serial(dim):
-                        rounded[i] = T.cast(row[i], "bfloat16")
-                        row[i] = T.cast(rounded[i], "float32")
-                    acc[0] = 0
-                    for i in T.serial(dim):
-                        acc[0] = acc[0] + row[i] * row[i]
-                    inv = T.rsqrt(acc[0] / dim + eps)
-                    for i in T.serial(dim):
-                        rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                    _quantize_fp32(row, rounded)
+                    _rms_norm_fp32(row, Weight, acc, eps)
+                    _quantize_fp32(row, rounded)
                     lo = T.alloc_var("int32")
                     hi = T.alloc_var("int32")
                     lo = 0
@@ -751,25 +777,20 @@ def postprocess(cfg):
                     seq = lo
                     freq_row = Past[seq] + task - Cu[seq]
                     for pair in T.serial(pairs):
-                        real = T.cast(rounded[nope + pair * 2], "float32")
-                        imag = T.cast(rounded[nope + pair * 2 + 1], "float32")
+                        real = row[nope + pair * 2]
+                        imag = row[nope + pair * 2 + 1]
                         cos = Cos[freq_row, pair]
                         sin = Sin[freq_row, pair]
-                        rounded[nope + pair * 2] = T.cast(real * cos - imag * sin, "bfloat16")
-                        rounded[nope + pair * 2 + 1] = T.cast(real * sin + imag * cos, "bfloat16")
+                        row[nope + pair * 2] = real * cos - imag * sin
+                        row[nope + pair * 2 + 1] = real * sin + imag * cos
+                    _store_bf16(row, rounded)
                     T.copy(rounded, Raw[task, :])
                 if task < capacity:
                     if task < OutCu[ns]:
                         T.copy(Cmp[task, :], row)
-                        for i in T.serial(dim):
-                            rounded[i] = T.cast(row[i], "bfloat16")
-                            row[i] = T.cast(rounded[i], "float32")
-                        acc[0] = 0
-                        for i in T.serial(dim):
-                            acc[0] = acc[0] + row[i] * row[i]
-                        inv = T.rsqrt(acc[0] / dim + eps)
-                        for i in T.serial(dim):
-                            rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                        _quantize_fp32(row, rounded)
+                        _rms_norm_fp32(row, Weight, acc, eps)
+                        _quantize_fp32(row, rounded)
                         lo = T.alloc_var("int32")
                         hi = T.alloc_var("int32")
                         lo = 0
@@ -784,12 +805,13 @@ def postprocess(cfg):
                         local = task - OutCu[seq]
                         freq_row = (Past[seq] // ratio) * ratio + local * ratio
                         for pair in T.serial(pairs):
-                            real = T.cast(rounded[nope + pair * 2], "float32")
-                            imag = T.cast(rounded[nope + pair * 2 + 1], "float32")
+                            real = row[nope + pair * 2]
+                            imag = row[nope + pair * 2 + 1]
                             cos = Cos[freq_row, pair]
                             sin = Sin[freq_row, pair]
-                            rounded[nope + pair * 2] = T.cast(real * cos - imag * sin, "bfloat16")
-                            rounded[nope + pair * 2 + 1] = T.cast(real * sin + imag * cos, "bfloat16")
+                            row[nope + pair * 2] = real * cos - imag * sin
+                            row[nope + pair * 2 + 1] = real * sin + imag * cos
+                        _store_bf16(row, rounded)
                         T.copy(rounded, Y[task, :])
 
     return post_kernel
