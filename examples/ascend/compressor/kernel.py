@@ -669,12 +669,13 @@ def _quantize_fp32(row, scratch):
 def _rms_norm_fp32(row, weight, acc, eps):
     with T.SimdVF():
         mask = T.simd.pset(32)
-        total = T.simd.vdup(0.0, "float32")
+        total = T.simd.alloc_local((1,), "float32")
+        total[0] = T.simd.vdup(0.0, "float32")
         chunks = row.shape[0] // 64
         for chunk in T.serial(chunks):
             values = T.simd.vld(row[chunk * 64])
-            total = T.simd.vadd(total, T.simd.vmul(values, values, mask), mask)
-        T.simd.vsts(acc[0], T.simd.vcadd(total, mask), T.simd.pset(1), dist="ONEPT_B32")
+            total[0] = T.simd.vadd(total[0], T.simd.vmul(values, values, mask), mask)
+        T.simd.vsts(acc[0], T.simd.vcadd(total[0], mask), T.simd.pset(1), dist="ONEPT_B32")
     inv = T.rsqrt(acc[0] / row.shape[0] + eps)
     with T.SimdVF():
         mask = T.simd.pset(32)
