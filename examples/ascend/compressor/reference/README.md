@@ -13,7 +13,10 @@ from being treated as a standalone importable Python module.
 `../reference.py` verifies the digest and uses AST to return FP32 pooled KV
 immediately before `self.norm(kv.to(dtype))`. It preserves the original projection,
 overlap transform, pooling and state logic, substituting the nonquantized
-FP32 `nn.Linear` path for upstream Linear. Norm, RoPE, rotation and quantization
+FP32 `nn.Linear` path for upstream Linear. The snapshot assigns
+`overlap = compress_ratio == 4`. After the digest check, the loader adds an
+`overlap` argument so r=2 can use that same transform; the default remains
+`compress_ratio == 4`. Norm, RoPE, rotation and quantization
 are outside this example's contract.
 
 Packed sequence iteration, absolute ring-state conversion, output state capture,

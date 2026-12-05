@@ -5,6 +5,8 @@ import importlib
 
 
 def unsupported_reason(case):
+    if case["r"] == 2 and case["c"] == 2:
+        return "native compressor enables overlap only for cmp_ratio 4; r2 overlap is TileLang-only"
     if any(p < 0 or p + n > 2**31 - 1 for p, n in zip(case["past"], case["lengths"])):
         return "native start_pos is int32; huge int64 history is TileLang-only, never truncated"
     if case.get("native_cache_mode") == "ring":

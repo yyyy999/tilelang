@@ -109,7 +109,7 @@ def main():
     if args.suite == "sweep":
         selected = []
         for h in args.hidden:
-            for dim, ratio, overlap in ((512, 128, 1), (512, 4, 2), (128, 4, 2)):
+            for dim, ratio, overlap in ((512, 2, 2), (128, 2, 2)):
                 for nt in args.tokens:
                     if not 4 <= nt <= 131072:
                         parser.error("sweep T must be in [4,131072]")

@@ -18,8 +18,10 @@ It stops before RMSNorm, RoPE, rotation, and quantization.
 
 ## Contract
 
-Supported `(D,r,c)` configurations are `(512,128,1)`, `(512,4,2)`, and `(128,4,2)`;
-H is 4096 or 7168. Here r is the compression ratio and c selects overlap.
+Supported `(D,r,c)` configurations are `(512,2,2)` and `(128,2,2)`; H is 4096 or 7168.
+r is the compression ratio and c is the overlap factor. Overlap is on: each output
+pools `2r` positions, the previous block's low D channels with the current block's
+high D channels.
 All tensors are contiguous on one NPU. Weights have shape `[cD,H]`, without a
 transpose at the API boundary.
 
@@ -44,9 +46,9 @@ one another. Each absolute token position uses slot `position % (c*r)`, storing
 all cD channels. Score state already includes APE; slots not written by this call
 must preserve their input bits.
 
-r4 pools the first D channels of the previous block with the second D channels
-of the current block. Missing history is masked with zero KV and negative
-infinity score. r128 uses a single non-overlapping block. Packed sequences may
+Each output pools the first D channels of the previous block with the second D
+channels of the current block. Missing history is masked with zero KV and negative
+infinity score. Packed sequences may
 have empty segments, but total T and N must be positive, with
 `N <= min(T,4096)` and `T <= 131072`. Cu must start at zero, be nondecreasing, and
 end at T. History lengths are nonnegative int64, and p+L must not overflow.
@@ -60,20 +62,14 @@ is the allocating, one-call interface. Both submit on the current NPU stream.
 
 ## Implementation
 
-Projection uses 128-token tiles and shape-dependent split-K. Packed r4 work is
-divided into sequence-local tiles: reduction handles up to 12 token rows, and
-pooling packs up to four outputs without crossing a sequence boundary.
+Projection uses 128-token tiles and shape-dependent split-K. Reduction and pooling
+are the generic kernels: one output group per task, and a 64-wide channel tile.
 
 When split-K is one, pooling consumes projection storage directly. The middle
 kernel only produces retained state and metadata, avoiding the full Q allocation
 and P-to-Q copy. New scores receive APE during pooling; historical scores do not
 receive it twice. This still uses three sequential kernel launches and does not
 provide a mixed Cube/Vector producer-consumer pipeline.
-
-The packed reduction initializes the full allocated 12-row UB tile. A dynamic
-zero-fill VF triggered CANN 9.2's `Outputs are not allowed in vector function`
-backend failure; arithmetic and GM writeback still use the valid row count.
-The Dc32 score path includes initialized physical padding for full-vector loads.
 
 ## Run
 
@@ -93,8 +89,8 @@ python examples/ascend/compressor/run_compressor.py --suite smoke \
 python -m pytest examples/ascend/compressor/test_compressor.py -q
 ```
 
-The default smoke suite has six short history/tail cases. A sweep covers H7168,
-three configurations, T128/512/2048/8192, and single/packed layouts (24 cases):
+The default smoke suite has four short history/tail cases. A sweep covers H7168,
+both head sizes, T128/512/2048/8192, and single/packed layouts (16 cases):
 
 ```bash
 python examples/ascend/compressor/run_compressor.py --suite sweep \
@@ -124,7 +120,9 @@ public-wrapper positional ordering mismatches. `--ascendc-module` and
 `--ascendc-op` override installed names. Both schemas and bound argument types
 are saved before the first native call.
 
-The wheel returns BF16 compressed values and updates a merged FP32 cache in
+r2 overlap is not issued to the native wheel: that implementation enables overlap
+only for compression ratio 4. Those cases are recorded as skipped, not as zero
+latency. The wheel returns BF16 compressed values and updates a merged FP32 cache in
 place; it does not return the TileLang metadata or complete separate ring-state
 outputs. It also allocates outputs inside its API. Consequently the comparison
 is a native-API diagnostic, not equal-boundary FP32 performance acceptance.
@@ -169,18 +167,9 @@ skips, not zero-latency samples.
 
 ## Evidence and limitations
 
-The kernel matches the packed/direct candidate tested in the local development
-campaign. The returned H7168 sweep reported all 24 cases passing their respective
-accuracy gates. At T8192, r4 packed overhead versus N1 was about 3.86 us for D512
-and 0.99 us for D128, down from approximately 461/195 us in historical runs.
-These are different-run measurements, not controlled same-input A/B claims.
-The resulting example API and runner have since been reorganized; they require
-fresh device validation. The source snapshot, CPU hand checks and native compiler
-checks are not a substitute for executing this integrated example on an NPU.
-
-Long-sequence performance is not uniformly ahead of the native wheel. In the
-returned sweep, T8192 TileLang/native latencies were about 878.60/800.84 us for
-single D512/r4 and 270.51/228.55 us for single D128/r4. Static split/tiling choices
-and device-stage profiles need further work; no universal speedup is claimed.
-The supplied CSVs do not establish the server's exact SoC, clock, or full software
-identity, nor support MFU/BWU conclusions.
+r4 and r128 specialized kernels are not in this tree. Earlier H7168 r4 sweep numbers
+do not describe the remaining generic r2 kernels. CPU checks cover the overlap
+window, ring continuation, and metadata. They are not a substitute for executing
+this example on an NPU. Static split/tiling choices and device-stage profiles still
+need measurement; no speedup against the native wheel is claimed. The native wheel
+does not implement r2 overlap, so that provider records these cases as skipped.

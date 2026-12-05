@@ -67,7 +67,9 @@ def command(args):
 
 def cases(suite):
     result = []
-    configs = [(h, d, r, c) for h in (4096, 7168) for d, r, c in ((512, 128, 1), (512, 4, 2), (128, 4, 2))]
+    configs = [
+        (h, d, r, c) for h in (4096, 7168) for d, r, c in ((512, 2, 2), (128, 2, 2))
+    ]
     for h, d, r, c in configs:
         fixtures = {
             "smoke": [("tail", [17], [r - 1])],

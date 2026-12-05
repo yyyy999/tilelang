@@ -35,6 +35,28 @@ def _load_pooling_class():
     if len(cut) != 1:
         raise RuntimeError("upstream normalization boundary changed")
     forward.body = forward.body[: cut[0]] + [ast.Return(value=ast.Name(id="kv", ctx=ast.Load()))]
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    overlap_assign = next(
+        stmt
+        for stmt in init.body
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Attribute)
+        and stmt.targets[0].attr == "overlap"
+    )
+    # Snapshot ties overlap to compress_ratio == 4. Keep that default, and allow
+    # r=2 to opt into the same overlap_transform via an explicit argument.
+    overlap_assign.value = ast.IfExp(
+        test=ast.Compare(
+            left=ast.Name(id="overlap", ctx=ast.Load()),
+            ops=[ast.Is()],
+            comparators=[ast.Constant(value=None)],
+        ),
+        body=overlap_assign.value,
+        orelse=ast.Name(id="overlap", ctx=ast.Load()),
+    )
+    init.args.args.append(ast.arg(arg="overlap"))
+    init.args.defaults.append(ast.Constant(value=None))
     ast.fix_missing_locations(tree)
 
     # Exact non-quantized upstream Linear path is F.linear with no bias.
@@ -52,8 +74,8 @@ OfficialPooling = _load_pooling_class()
 @torch.no_grad()
 def official_golden(x, w_kv, w_score, ape, cu_seqlens, processed_lens, kv_state_in, score_state_in, *, r, c, safe_capacity=False):
     """CPU-only golden; all device candidates must independently implement this API."""
-    if c != 1 + (r == 4):
-        raise ValueError("official model supports overlap only for r=4")
+    if (r, c) != (2, 2):
+        raise ValueError("unsupported compressor reference configuration")
     from types import SimpleNamespace
 
     N, width = processed_lens.numel(), w_kv.shape[0]
@@ -63,7 +85,13 @@ def official_golden(x, w_kv, w_score, ape, cu_seqlens, processed_lens, kv_state_
     capacity = min(x.shape[0], x.shape[0] // r + N) if safe_capacity else int(out_cu[-1])
     compressed = torch.empty(capacity, D, dtype=torch.float32)
     kv_out, score_out = kv_state_in.clone(), score_state_in.clone()
-    model = OfficialPooling(SimpleNamespace(dim=x.shape[1], rope_head_dim=0, norm_eps=1e-6, max_batch_size=1), r, D, False)
+    model = OfficialPooling(
+        SimpleNamespace(dim=x.shape[1], rope_head_dim=0, norm_eps=1e-6, max_batch_size=1),
+        r,
+        D,
+        False,
+        c == 2,
+    )
     model.wkv.weight.copy_(w_kv.float())
     model.wgate.weight.copy_(w_score.float())
     model.ape.copy_(ape)
