@@ -1,7 +1,10 @@
 """Compressor forward: shape-specialized TileLang, no host tensor computation.
 
 Projection -> deterministic partial reduction/state/metadata -> stable pooling.
-The immutable historical inputs remain live until pooling finishes.
+Optional BF16 RMSNorm and tail RoPE follow in a separate kernel.
+The immutable historical state cache remains live until pooling finishes.
+cache_mode 2 addresses one ring block per sequence, and block id 0 is valid.
+cache_mode 1 addresses a paged table, where block id 0 is the skip sentinel.
 """
 
 from dataclasses import dataclass
@@ -17,6 +20,14 @@ class Config:
     dim: int
     ratio: int
     overlap: int
+    cache_mode: int = 2
+    block_size: int = 128
+    blocks: int = 1
+    pages: int = 1
+    norm: bool = False
+    rope: bool = False
+    rope_head_dim: int = 0
+    freq_len: int = 0
 
     def __post_init__(self):
         if self.hidden not in (4096, 7168):
@@ -28,6 +39,19 @@ class Config:
             raise ValueError("unsupported compressor configuration")
         if not 1 <= self.sequences <= min(self.tokens, 4096) or self.tokens > 131072:
             raise ValueError("invalid packed shape")
+        if self.cache_mode not in (1, 2):
+            raise ValueError("cache_mode must be 1 (paged) or 2 (ring)")
+        if self.block_size < 1 or self.blocks < 1 or self.pages < 1:
+            raise ValueError("invalid state cache geometry")
+        if self.cache_mode == 2 and self.pages != 1:
+            raise ValueError("ring cache_mode uses one block per sequence")
+        if self.rope:
+            if self.rope_head_dim <= 0 or self.rope_head_dim > self.dim or self.rope_head_dim % 2:
+                raise ValueError("rope_head_dim must be a positive even size within head_dim")
+            if self.freq_len < 1:
+                raise ValueError("rope requires a frequency table")
+        elif self.rope_head_dim or self.freq_len:
+            raise ValueError("rope_head_dim and freq_len require rope")
 
     @property
     def width(self):
@@ -51,19 +75,8 @@ class Config:
         return min(28, ((self.tokens + 127) // 128) * (self.width // 128) * self.splits)
 
     @property
-    def pool_groups(self):
-        return 1
-
-    @property
-    def pool_dim(self):
-        return 64
-
-    @property
     def pool_blocks(self):
-        return min(
-            56,
-            ((self.capacity + self.pool_groups - 1) // self.pool_groups) * (self.dim // self.pool_dim),
-        )
+        return min(56, self.capacity * (self.dim // 64))
 
 
 def projection(cfg):
@@ -114,18 +127,22 @@ def projection(cfg):
 
 
 def reduce_state_metadata(cfg):
-    nt, ns, width, slots, ratio, splits = (
+    nt, ns, width, ratio, splits = (
         cfg.tokens,
         cfg.sequences,
         cfg.width,
-        cfg.slots,
         cfg.ratio,
         cfg.splits,
     )
     tiles, rows = width // 128, 8
     projection_tasks = ((nt + rows - 1) // rows) * tiles
-    state_tasks = ns * slots * tiles
-    blocks = 56
+    block_size, cache_mode = cfg.block_size, cfg.cache_mode
+    page_extent = 1 if cache_mode == 2 else cfg.pages
+    row_count = page_extent * block_size
+    units = row_count * tiles
+    cores = 56
+    state_shape = (cfg.blocks, block_size, 2 * width)
+    table_shape = (ns,) if cache_mode == 2 else (ns, cfg.pages)
 
     @T.prim_func
     def reduce_state_kernel(
@@ -133,17 +150,16 @@ def reduce_state_metadata(cfg):
         Ps: T.Tensor((splits, nt, width), "float32"),
         Ape: T.Tensor((ratio, width), "float32"),
         Cu: T.Tensor((ns + 1,), "int32"),
-        Past: T.Tensor((ns,), "int64"),
-        Kin: T.Tensor((ns, slots, width), "float32"),
-        Sin: T.Tensor((ns, slots, width), "float32"),
+        Past: T.Tensor((ns,), "int32"),
+        StateIn: T.Tensor(state_shape, "float32"),
+        Table: T.Tensor(table_shape, "int32"),
         Qkv: T.Tensor((nt, width), "float32"),
         Qs: T.Tensor((nt, width), "float32"),
-        Kout: T.Tensor((ns, slots, width), "float32"),
-        Sout: T.Tensor((ns, slots, width), "float32"),
+        StateOut: T.Tensor(state_shape, "float32"),
         OutCu: T.Tensor((ns + 1,), "int32"),
-        PastOut: T.Tensor((ns,), "int64"),
+        PastOut: T.Tensor((ns,), "int32"),
     ):
-        with T.Kernel(blocks) as bx:
+        with T.Kernel(cores) as bx:
             pk = T.alloc_shared((rows, 128), "float32")
             ps = T.alloc_shared((rows, 128), "float32")
             ak = T.alloc_shared((rows, 128), "float32")
@@ -153,8 +169,8 @@ def reduce_state_metadata(cfg):
             seq = T.alloc_var("int32")
             lo = T.alloc_var("int32")
             hi = T.alloc_var("int32")
-            for it in T.serial((projection_tasks + blocks - 1) // blocks):
-                task = it * blocks + bx
+            for it in T.serial((projection_tasks + cores - 1) // cores):
+                task = it * cores + bx
                 if task < projection_tasks:
                     first = task // tiles * rows
                     channel = task % tiles * 128
@@ -203,7 +219,7 @@ def reduce_state_metadata(cfg):
                             else:
                                 hi = mid
                         seq = lo
-                        pos = Past[seq] + T.cast(token - Cu[seq], "int64")
+                        pos = T.cast(Past[seq], "int64") + T.cast(token - Cu[seq], "int64")
                         T.copy(
                             Ape[T.cast(pos % ratio, "int32"), channel : channel + 128],
                             ape,
@@ -218,11 +234,27 @@ def reduce_state_metadata(cfg):
                                         T.simd.vld(ape[offset]),
                                     ),
                                 )
-                        end = Past[seq] + T.cast(Cu[seq + 1] - Cu[seq], "int64")
-                        if end - pos <= slots:
-                            slot = T.cast(pos % slots, "int32")
-                            T.copy(ak[row, :], Kout[seq, slot, channel : channel + 128])
-                            T.copy(ass[row, :], Sout[seq, slot, channel : channel + 128])
+                        end = T.cast(Past[seq], "int64") + T.cast(Cu[seq + 1] - Cu[seq], "int64")
+                        cache_row = T.cast(T.floormod(pos, block_size), "int32")
+                        # Ring rows alias, so only the latest block_size tokens are stored.
+                        # Paged positions do not alias. Block 0 is a real ring block and a paged skip.
+                        if cache_mode == 2:
+                            block_id = Table[seq]
+                            if end - pos <= block_size:
+                                T.copy(ak[row, :], StateOut[block_id, cache_row, channel : channel + 128])
+                                T.copy(
+                                    ass[row, :],
+                                    StateOut[block_id, cache_row, width + channel : width + channel + 128],
+                                )
+                        else:
+                            page = T.cast(pos // block_size, "int32")
+                            block_id = Table[seq, page]
+                            if block_id != 0:
+                                T.copy(ak[row, :], StateOut[block_id, cache_row, channel : channel + 128])
+                                T.copy(
+                                    ass[row, :],
+                                    StateOut[block_id, cache_row, width + channel : width + channel + 128],
+                                )
                     T.copy(
                         ak[:count, :],
                         Qkv[first : first + count, channel : channel + 128],
@@ -231,33 +263,50 @@ def reduce_state_metadata(cfg):
                         ass[:count, :],
                         Qs[first : first + count, channel : channel + 128],
                     )
-            # Only retained old slots are copied here. Updated slots have their
-            # unique writer in the Q producer above; no cross-core Q reads.
-            for it in T.serial((state_tasks + blocks - 1) // blocks):
-                task = it * blocks + bx
-                if task < state_tasks:
-                    batch = task // (slots * tiles)
-                    slot = task // tiles % slots
+            # Rows not written above are copied from the input snapshot. New
+            # tokens already have one writer in the Q producer; no cross-core Q reads.
+            for it in T.serial((units + cores - 1) // cores):
+                task = it * cores + bx
+                if task < units:
+                    flat = task // tiles
                     channel = task % tiles * 128
-                    end = Past[batch] + T.cast(Cu[batch + 1] - Cu[batch], "int64")
-                    last = end - 1 - T.floormod(end - 1 - T.cast(slot, "int64"), slots)
-                    if last < Past[batch] or last < 0:
-                        T.copy(Kin[batch, slot, channel : channel + 128], pk[0, :])
-                        T.copy(Sin[batch, slot, channel : channel + 128], ps[0, :])
-                        T.copy(pk[0, :], Kout[batch, slot, channel : channel + 128])
-                        T.copy(ps[0, :], Sout[batch, slot, channel : channel + 128])
+                    for batch in T.serial(ns):
+                        end = T.cast(Past[batch], "int64") + T.cast(Cu[batch + 1] - Cu[batch], "int64")
+                        if cache_mode == 2:
+                            block_id = Table[batch]
+                            local = flat
+                            last = end - 1 - T.floormod(end - 1 - T.cast(local, "int64"), block_size)
+                            untouched = last < T.cast(Past[batch], "int64") or last < 0
+                        else:
+                            page = flat // block_size
+                            local = flat % block_size
+                            block_id = Table[batch, page]
+                            absolute = T.cast(page, "int64") * block_size + local
+                            untouched = absolute < T.cast(Past[batch], "int64") or absolute >= end
+                            untouched = block_id != 0 and untouched
+                        if untouched:
+                            T.copy(StateIn[block_id, local, channel : channel + 128], pk[0, :])
+                            T.copy(
+                                StateIn[block_id, local, width + channel : width + channel + 128],
+                                ps[0, :],
+                            )
+                            T.copy(pk[0, :], StateOut[block_id, local, channel : channel + 128])
+                            T.copy(
+                                ps[0, :],
+                                StateOut[block_id, local, width + channel : width + channel + 128],
+                            )
             # Independent prefix queries avoid a global barrier in this kernel.
             # N=1 in the frozen performance set; large-N throughput is unmeasured.
             with T.SimtVF(threads=128):
                 prefix = T.alloc_local((1,), "int32")
                 for index in T.Parallel(ns + 1):
-                    if index % blocks == bx:
+                    if index % cores == bx:
                         prefix[0] = 0
                         for j in T.serial(index):
                             prefix[0] += T.cast((Past[j] % ratio + Cu[j + 1] - Cu[j]) // ratio, "int32")
                         OutCu[index] = prefix[0]
                         if index < ns:
-                            PastOut[index] = Past[index] + T.cast(Cu[index + 1] - Cu[index], "int64")
+                            PastOut[index] = Past[index] + (Cu[index + 1] - Cu[index])
 
     return reduce_state_kernel
 
@@ -265,159 +314,134 @@ def reduce_state_metadata(cfg):
 def pool(cfg):
     nt, ns, width, slots = cfg.tokens, cfg.sequences, cfg.width, cfg.slots
     dim, ratio, overlap, capacity = cfg.dim, cfg.ratio, cfg.overlap, cfg.capacity
-    groups, dc = cfg.pool_groups, cfg.pool_dim
+    dc = 64
     dtiles = dim // dc
-    tasks = ((capacity + groups - 1) // groups) * dtiles
+    tasks = capacity * dtiles
     blocks = cfg.pool_blocks
+    block_size, cache_mode = cfg.block_size, cfg.cache_mode
+    state_shape = (cfg.blocks, block_size, 2 * width)
+    table_shape = (ns,) if cache_mode == 2 else (ns, cfg.pages)
 
     @T.prim_func
     def pool_kernel(
         Qkv: T.Tensor((nt, width), "float32"),
         Qs: T.Tensor((nt, width), "float32"),
         Cu: T.Tensor((ns + 1,), "int32"),
-        Past: T.Tensor((ns,), "int64"),
-        Kin: T.Tensor((ns, slots, width), "float32"),
-        Sin: T.Tensor((ns, slots, width), "float32"),
+        Past: T.Tensor((ns,), "int32"),
+        StateIn: T.Tensor(state_shape, "float32"),
+        Table: T.Tensor(table_shape, "int32"),
         OutCu: T.Tensor((ns + 1,), "int32"),
         Out: T.Tensor((capacity, dim), "float32"),
     ):
         with T.Kernel(blocks) as bx:
-            keys = T.alloc_shared((slots, groups * dc), "float32")
-            scores = T.alloc_shared((slots, groups * dc), "float32")
-            numerator = T.alloc_shared((groups * dc,), "float32")
+            keys = T.alloc_shared((slots, dc), "float32")
+            scores = T.alloc_shared((slots, dc), "float32")
+            numerator = T.alloc_shared((dc,), "float32")
             for it in T.serial((tasks + blocks - 1) // blocks):
                 task = it * blocks + bx
                 if task < tasks:
-                    first = task // dtiles * groups
+                    first = task // dtiles
                     dbase = task % dtiles * dc
-                    with T.SimdVF():
-                        # Invalid capacity groups use finite dummy scores.
-                        for q in T.serial(slots):
-                            for chunk in T.unroll(groups * dc // 64):
-                                zero = T.simd.vdup(0.0, "float32")
-                                T.simd.vsts(keys[q, chunk * 64], zero)
-                                T.simd.vsts(scores[q, chunk * 64], zero)
-                    for g in T.serial(groups):
-                        outrow = first + g
-                        if outrow < OutCu[ns]:
-                            lo = T.alloc_var("int32")
-                            hi = T.alloc_var("int32")
-                            lo = 0
-                            hi = ns
-                            while lo < hi:
-                                mid = (lo + hi) // 2
-                                if OutCu[mid + 1] <= outrow:
-                                    lo = mid + 1
-                                else:
-                                    hi = mid
-                            seq = lo
-                            localgroup = outrow - OutCu[seq]
-                            blockend = (Past[seq] // ratio + 1 + T.cast(localgroup, "int64")) * ratio
-                            absolute0 = blockend - slots
-                            with T.SimdVF():
-                                mask = T.simd.update_mask(dc)
-                                minus_inf = T.simd.vdup(-T.infinity("float32"), "float32")
-                                for q in T.serial(slots):
-                                    T.simd.vsts(scores[q, g * dc], minus_inf, mask, extent=dc)
-                            for part in T.unroll(overlap):
-                                qlo, qhi = part * ratio, (part + 1) * ratio
-                                channel = dbase + part * dim
-                                valid = T.max(T.cast(qlo, "int64"), -absolute0)
-                                histend = T.min(T.cast(qhi, "int64"), Past[seq] - absolute0)
-                                if valid < histend:
-                                    hs = T.cast(valid, "int32")
-                                    slot = T.cast((absolute0 + valid) % slots, "int32")
-                                    length = T.min(T.cast(histend - valid, "int32"), slots - slot)
-                                    T.copy(
-                                        Kin[
-                                            seq,
-                                            slot : slot + length,
-                                            channel : channel + dc,
-                                        ],
-                                        keys[hs : hs + length, g * dc : (g + 1) * dc],
-                                    )
-                                    T.copy(
-                                        Sin[
-                                            seq,
-                                            slot : slot + length,
-                                            channel : channel + dc,
-                                        ],
-                                        scores[hs : hs + length, g * dc : (g + 1) * dc],
-                                    )
-                                    rest = T.cast(histend - valid, "int32") - length
-                                    if rest > 0:
-                                        T.copy(
-                                            Kin[seq, :rest, channel : channel + dc],
-                                            keys[
-                                                hs + length : hs + length + rest,
-                                                g * dc : (g + 1) * dc,
-                                            ],
-                                        )
-                                        T.copy(
-                                            Sin[seq, :rest, channel : channel + dc],
-                                            scores[
-                                                hs + length : hs + length + rest,
-                                                g * dc : (g + 1) * dc,
-                                            ],
-                                        )
-                                current = T.max(valid, Past[seq] - absolute0)
-                                if current < qhi:
-                                    begin = T.cast(current, "int32")
-                                    token = Cu[seq] + T.cast(absolute0 + current - Past[seq], "int32")
-                                    length = qhi - begin
-                                    T.copy(
-                                        Qkv[
-                                            token : token + length,
-                                            channel : channel + dc,
-                                        ],
-                                        keys[begin:qhi, g * dc : (g + 1) * dc],
-                                    )
-                                    T.copy(
-                                        Qs[
-                                            token : token + length,
-                                            channel : channel + dc,
-                                        ],
-                                        scores[begin:qhi, g * dc : (g + 1) * dc],
-                                    )
-                    with T.SimdVF():
-                        m = T.simd.alloc_local((1,), "float32")
-                        z = T.simd.alloc_local((1,), "float32")
-                        v = T.simd.alloc_local((1,), "float32")
-                        for chunk in T.unroll(groups * dc // 64):
-                            base = chunk * 64
-                            m[0] = T.simd.vld(scores[0, base])
+                    if first < OutCu[ns]:
+                        with T.SimdVF():
+                            for q in T.serial(slots):
+                                T.simd.vsts(keys[q, 0], T.simd.vdup(0.0, "float32"))
+                        lo = T.alloc_var("int32")
+                        hi = T.alloc_var("int32")
+                        lo = 0
+                        hi = ns
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if OutCu[mid + 1] <= first:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        seq = lo
+                        localgroup = first - OutCu[seq]
+                        blockend = (T.cast(Past[seq], "int64") // ratio + 1 + T.cast(localgroup, "int64")) * ratio
+                        absolute0 = blockend - slots
+                        with T.SimdVF():
+                            mask = T.simd.update_mask(dc)
+                            minus_inf = T.simd.vdup(-T.infinity("float32"), "float32")
+                            for q in T.serial(slots):
+                                T.simd.vsts(scores[q, 0], minus_inf, mask, extent=dc)
+                        for part in T.unroll(overlap):
+                            qlo, qhi = part * ratio, (part + 1) * ratio
+                            channel = dbase + part * dim
+                            valid = T.max(T.cast(qlo, "int64"), -absolute0)
+                            histend = T.min(T.cast(qhi, "int64"), T.cast(Past[seq], "int64") - absolute0)
+                            if valid < histend:
+                                # One token at a time: paged history crosses pages and ring history wraps.
+                                for step in T.serial(ratio):
+                                    if step < T.cast(histend - valid, "int32"):
+                                        pos = absolute0 + valid + T.cast(step, "int64")
+                                        q = T.cast(valid, "int32") + step
+                                        cache_row = T.cast(T.floormod(pos, block_size), "int32")
+                                        if cache_mode == 2:
+                                            block_id = Table[seq]
+                                        else:
+                                            page = T.cast(pos // block_size, "int32")
+                                            block_id = Table[seq, page]
+                                        if cache_mode == 2 or block_id != 0:
+                                            T.copy(
+                                                StateIn[block_id, cache_row : cache_row + 1, channel : channel + dc],
+                                                keys[q : q + 1, :],
+                                            )
+                                            T.copy(
+                                                StateIn[
+                                                    block_id,
+                                                    cache_row : cache_row + 1,
+                                                    width + channel : width + channel + dc,
+                                                ],
+                                                scores[q : q + 1, :],
+                                            )
+                            current = T.max(valid, T.cast(Past[seq], "int64") - absolute0)
+                            if current < qhi:
+                                begin = T.cast(current, "int32")
+                                token = Cu[seq] + T.cast(absolute0 + current - T.cast(Past[seq], "int64"), "int32")
+                                length = qhi - begin
+                                T.copy(
+                                    Qkv[token : token + length, channel : channel + dc],
+                                    keys[begin:qhi, :],
+                                )
+                                T.copy(
+                                    Qs[token : token + length, channel : channel + dc],
+                                    scores[begin:qhi, :],
+                                )
+                        with T.SimdVF():
+                            m = T.simd.alloc_local((1,), "float32")
+                            z = T.simd.alloc_local((1,), "float32")
+                            v = T.simd.alloc_local((1,), "float32")
+                            m[0] = T.simd.vld(scores[0, 0])
                             for q in T.serial(1, slots):
-                                m[0] = T.simd.vmax(m[0], T.simd.vld(scores[q, base]))
+                                m[0] = T.simd.vmax(m[0], T.simd.vld(scores[q, 0]))
                             z[0] = T.simd.vdup(0.0, "float32")
                             v[0] = T.simd.vdup(0.0, "float32")
                             for q in T.serial(slots):
-                                weight = T.simd.vexp(T.simd.vsub(T.simd.vld(scores[q, base]), m[0]))
+                                weight = T.simd.vexp(T.simd.vsub(T.simd.vld(scores[q, 0]), m[0]))
                                 z[0] = T.simd.vadd(z[0], weight)
-                                v[0] = T.simd.vadd(v[0], T.simd.vmul(T.simd.vld(keys[q, base]), weight))
-                            T.simd.vsts(
-                                numerator[base],
-                                T.simd.vdiv(v[0], z[0], precision="exact"),
-                            )
-                    for g in T.serial(groups):
-                        if first + g < OutCu[ns]:
-                            T.copy(
-                                numerator[g * dc : (g + 1) * dc],
-                                Out[first + g, dbase : dbase + dc],
-                            )
+                                v[0] = T.simd.vadd(v[0], T.simd.vmul(T.simd.vld(keys[q, 0]), weight))
+                            T.simd.vsts(numerator[0], T.simd.vdiv(v[0], z[0], precision="exact"))
+                        T.copy(numerator, Out[first, dbase : dbase + dc])
 
     return pool_kernel
 
 
 
 def state_metadata_direct(cfg):
-    nt, ns, width, slots, ratio = (
+    nt, ns, width, ratio = (
         cfg.tokens,
         cfg.sequences,
         cfg.width,
-        cfg.slots,
         cfg.ratio,
     )
-    tiles, tasks = width // 128, ns * slots * (width // 128)
+    tiles = width // 128
+    block_size, cache_mode = cfg.block_size, cfg.cache_mode
+    page_extent = 1 if cache_mode == 2 else cfg.pages
+    units = page_extent * block_size * tiles
+    cores = 56
+    state_shape = (cfg.blocks, block_size, 2 * width)
+    table_shape = (ns,) if cache_mode == 2 else (ns, cfg.pages)
 
     @T.prim_func
     def reduce_state_kernel(
@@ -425,57 +449,67 @@ def state_metadata_direct(cfg):
         Ps: T.Tensor((1, nt, width), "float32"),
         Ape: T.Tensor((ratio, width), "float32"),
         Cu: T.Tensor((ns + 1,), "int32"),
-        Past: T.Tensor((ns,), "int64"),
-        Kin: T.Tensor((ns, slots, width), "float32"),
-        Sin: T.Tensor((ns, slots, width), "float32"),
-        Qkv: T.Tensor((nt, width), "float32"),
-        Qs: T.Tensor((nt, width), "float32"),
-        Kout: T.Tensor((ns, slots, width), "float32"),
-        Sout: T.Tensor((ns, slots, width), "float32"),
+        Past: T.Tensor((ns,), "int32"),
+        StateIn: T.Tensor(state_shape, "float32"),
+        Table: T.Tensor(table_shape, "int32"),
+        StateOut: T.Tensor(state_shape, "float32"),
         OutCu: T.Tensor((ns + 1,), "int32"),
-        PastOut: T.Tensor((ns,), "int64"),
+        PastOut: T.Tensor((ns,), "int32"),
     ):
-        with T.Kernel(56) as bx:
+        with T.Kernel(cores) as bx:
             key = T.alloc_shared((128,), "float32")
             score = T.alloc_shared((128,), "float32")
             ape = T.alloc_shared((128,), "float32")
-            for it in T.serial((tasks + 55) // 56):
-                task = it * 56 + bx
-                if task < tasks:
-                    seq = task // (slots * tiles)
-                    slot = task // tiles % slots
+            for it in T.serial((units + cores - 1) // cores):
+                task = it * cores + bx
+                if task < units:
+                    flat = task // tiles
                     channel = task % tiles * 128
-                    p = Past[seq]
-                    end = p + T.cast(Cu[seq + 1] - Cu[seq], "int64")
-                    last = end - 1 - T.floormod(end - 1 - T.cast(slot, "int64"), slots)
-                    if last >= p and last >= 0:
-                        token = Cu[seq] + T.cast(last - p, "int32")
-                        T.copy(Pkv[0, token, channel : channel + 128], key)
-                        T.copy(Ps[0, token, channel : channel + 128], score)
-                        phase = T.cast(last % ratio, "int32")
-                        T.copy(Ape[phase, channel : channel + 128], ape)
-                        with T.SimdVF():
-                            for chunk in T.unroll(2):
-                                off = chunk * 64
-                                T.simd.vsts(
-                                    score[off],
-                                    T.simd.vadd(T.simd.vld(score[off]), T.simd.vld(ape[off])),
-                                )
+                    if cache_mode == 2:
+                        local = flat
                     else:
-                        T.copy(Kin[seq, slot, channel : channel + 128], key)
-                        T.copy(Sin[seq, slot, channel : channel + 128], score)
-                    T.copy(key, Kout[seq, slot, channel : channel + 128])
-                    T.copy(score, Sout[seq, slot, channel : channel + 128])
+                        page = flat // block_size
+                        local = flat % block_size
+                    for seq in T.serial(ns):
+                        p = T.cast(Past[seq], "int64")
+                        end = p + T.cast(Cu[seq + 1] - Cu[seq], "int64")
+                        if cache_mode == 2:
+                            block_id = Table[seq]
+                            pos = end - 1 - T.floormod(end - 1 - T.cast(local, "int64"), block_size)
+                            fresh = pos >= p and pos >= 0
+                        else:
+                            block_id = Table[seq, page]
+                            pos = T.cast(page, "int64") * block_size + local
+                            fresh = pos >= p and pos < end
+                        if cache_mode == 2 or block_id != 0:
+                            if fresh:
+                                token = Cu[seq] + T.cast(pos - p, "int32")
+                                T.copy(Pkv[0, token, channel : channel + 128], key)
+                                T.copy(Ps[0, token, channel : channel + 128], score)
+                                phase = T.cast(pos % ratio, "int32")
+                                T.copy(Ape[phase, channel : channel + 128], ape)
+                                with T.SimdVF():
+                                    for chunk in T.unroll(2):
+                                        off = chunk * 64
+                                        T.simd.vsts(
+                                            score[off],
+                                            T.simd.vadd(T.simd.vld(score[off]), T.simd.vld(ape[off])),
+                                        )
+                            else:
+                                T.copy(StateIn[block_id, local, channel : channel + 128], key)
+                                T.copy(StateIn[block_id, local, width + channel : width + channel + 128], score)
+                            T.copy(key, StateOut[block_id, local, channel : channel + 128])
+                            T.copy(score, StateOut[block_id, local, width + channel : width + channel + 128])
             with T.SimtVF(threads=128):
                 prefix = T.alloc_local((1,), "int32")
                 for index in T.Parallel(ns + 1):
-                    if index % 56 == bx:
+                    if index % cores == bx:
                         prefix[0] = 0
                         for j in T.serial(index):
                             prefix[0] += T.cast((Past[j] % ratio + Cu[j + 1] - Cu[j]) // ratio, "int32")
                         OutCu[index] = prefix[0]
                         if index < ns:
-                            PastOut[index] = Past[index] + T.cast(Cu[index + 1] - Cu[index], "int64")
+                            PastOut[index] = Past[index] + (Cu[index + 1] - Cu[index])
 
     return reduce_state_kernel
 
@@ -484,10 +518,13 @@ def state_metadata_direct(cfg):
 def pool_direct(cfg):
     nt, ns, width, slots = cfg.tokens, cfg.sequences, cfg.width, cfg.slots
     dim, ratio, overlap, capacity = cfg.dim, cfg.ratio, cfg.overlap, cfg.capacity
-    groups, dc = cfg.pool_groups, cfg.pool_dim
+    dc = 64
     dtiles = dim // dc
-    tasks = ((capacity + groups - 1) // groups) * dtiles
+    tasks = capacity * dtiles
     blocks = cfg.pool_blocks
+    block_size, cache_mode = cfg.block_size, cfg.cache_mode
+    state_shape = (cfg.blocks, block_size, 2 * width)
+    table_shape = (ns,) if cache_mode == 2 else (ns, cfg.pages)
 
     @T.prim_func
     def pool_kernel(
@@ -495,170 +532,282 @@ def pool_direct(cfg):
         Qs: T.Tensor((nt, width), "float32"),
         Ape: T.Tensor((ratio, width), "float32"),
         Cu: T.Tensor((ns + 1,), "int32"),
-        Past: T.Tensor((ns,), "int64"),
-        Kin: T.Tensor((ns, slots, width), "float32"),
-        Sin: T.Tensor((ns, slots, width), "float32"),
+        Past: T.Tensor((ns,), "int32"),
+        StateIn: T.Tensor(state_shape, "float32"),
+        Table: T.Tensor(table_shape, "int32"),
         OutCu: T.Tensor((ns + 1,), "int32"),
         Out: T.Tensor((capacity, dim), "float32"),
     ):
         with T.Kernel(blocks) as bx:
-            keys = T.alloc_shared((slots, groups * dc), "float32")
-            scores = T.alloc_shared((slots, groups * dc), "float32")
-            ape = T.alloc_shared((ratio, 64), "float32")
-            numerator = T.alloc_shared((groups * dc,), "float32")
+            keys = T.alloc_shared((slots, dc), "float32")
+            scores = T.alloc_shared((slots, dc), "float32")
+            ape = T.alloc_shared((ratio, dc), "float32")
+            numerator = T.alloc_shared((dc,), "float32")
             for it in T.serial((tasks + blocks - 1) // blocks):
                 task = it * blocks + bx
                 if task < tasks:
-                    first = task // dtiles * groups
+                    first = task // dtiles
                     dbase = task % dtiles * dc
-                    with T.SimdVF():
-                        # Invalid capacity groups use finite dummy scores.
-                        for q in T.serial(slots):
-                            for chunk in T.unroll(groups * dc // 64):
-                                zero = T.simd.vdup(0.0, "float32")
-                                T.simd.vsts(keys[q, chunk * 64], zero)
-                                T.simd.vsts(scores[q, chunk * 64], zero)
-                    for g in T.serial(groups):
-                        outrow = first + g
-                        if outrow < OutCu[ns]:
-                            lo = T.alloc_var("int32")
-                            hi = T.alloc_var("int32")
-                            lo = 0
-                            hi = ns
-                            while lo < hi:
-                                mid = (lo + hi) // 2
-                                if OutCu[mid + 1] <= outrow:
-                                    lo = mid + 1
-                                else:
-                                    hi = mid
-                            seq = lo
-                            localgroup = outrow - OutCu[seq]
-                            blockend = (Past[seq] // ratio + 1 + T.cast(localgroup, "int64")) * ratio
-                            absolute0 = blockend - slots
-                            with T.SimdVF():
-                                mask = T.simd.update_mask(dc)
-                                minus_inf = T.simd.vdup(-T.infinity("float32"), "float32")
-                                for q in T.serial(slots):
-                                    T.simd.vsts(scores[q, g * dc], minus_inf, mask, extent=dc)
-                            for part in T.unroll(overlap):
-                                qlo, qhi = part * ratio, (part + 1) * ratio
-                                channel = dbase + part * dim
-                                valid = T.max(T.cast(qlo, "int64"), -absolute0)
-                                histend = T.min(T.cast(qhi, "int64"), Past[seq] - absolute0)
-                                if valid < histend:
-                                    hs = T.cast(valid, "int32")
-                                    slot = T.cast((absolute0 + valid) % slots, "int32")
-                                    length = T.min(T.cast(histend - valid, "int32"), slots - slot)
-                                    T.copy(
-                                        Kin[
-                                            seq,
-                                            slot : slot + length,
-                                            channel : channel + dc,
-                                        ],
-                                        keys[hs : hs + length, g * dc : (g + 1) * dc],
-                                    )
-                                    T.copy(
-                                        Sin[
-                                            seq,
-                                            slot : slot + length,
-                                            channel : channel + dc,
-                                        ],
-                                        scores[hs : hs + length, g * dc : (g + 1) * dc],
-                                    )
-                                    rest = T.cast(histend - valid, "int32") - length
-                                    if rest > 0:
-                                        T.copy(
-                                            Kin[seq, :rest, channel : channel + dc],
-                                            keys[
-                                                hs + length : hs + length + rest,
-                                                g * dc : (g + 1) * dc,
-                                            ],
-                                        )
-                                        T.copy(
-                                            Sin[seq, :rest, channel : channel + dc],
-                                            scores[
-                                                hs + length : hs + length + rest,
-                                                g * dc : (g + 1) * dc,
-                                            ],
-                                        )
-                                current = T.max(valid, Past[seq] - absolute0)
-                                if current < qhi:
-                                    begin = T.cast(current, "int32")
-                                    token = Cu[seq] + T.cast(absolute0 + current - Past[seq], "int32")
-                                    length = qhi - begin
-                                    T.copy(
-                                        Qkv[
-                                            token : token + length,
-                                            channel : channel + dc,
-                                        ],
-                                        keys[begin:qhi, g * dc : (g + 1) * dc],
-                                    )
-                                    T.copy(
-                                        Qs[
-                                            token : token + length,
-                                            channel : channel + dc,
-                                        ],
-                                        scores[begin:qhi, g * dc : (g + 1) * dc],
-                                    )
-                                    phase = begin % ratio
-                                    T.copy(
-                                        Ape[
-                                            phase : phase + length,
-                                            channel : channel + dc,
-                                        ],
-                                        ape[:length, :dc],
-                                    )
-                                    with T.SimdVF():
-                                        mask = T.simd.update_mask(dc)
-                                        for row in T.serial(length):
-                                            T.simd.vsts(
-                                                scores[begin + row, g * dc],
-                                                T.simd.vadd(
-                                                    T.simd.vld(scores[begin + row, g * dc]),
-                                                    T.simd.vld(ape[row, 0]),
-                                                ),
-                                                mask,
-                                                extent=dc,
+                    if first < OutCu[ns]:
+                        with T.SimdVF():
+                            for q in T.serial(slots):
+                                T.simd.vsts(keys[q, 0], T.simd.vdup(0.0, "float32"))
+                        lo = T.alloc_var("int32")
+                        hi = T.alloc_var("int32")
+                        lo = 0
+                        hi = ns
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if OutCu[mid + 1] <= first:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        seq = lo
+                        localgroup = first - OutCu[seq]
+                        blockend = (T.cast(Past[seq], "int64") // ratio + 1 + T.cast(localgroup, "int64")) * ratio
+                        absolute0 = blockend - slots
+                        with T.SimdVF():
+                            mask = T.simd.update_mask(dc)
+                            minus_inf = T.simd.vdup(-T.infinity("float32"), "float32")
+                            for q in T.serial(slots):
+                                T.simd.vsts(scores[q, 0], minus_inf, mask, extent=dc)
+                        for part in T.unroll(overlap):
+                            qlo, qhi = part * ratio, (part + 1) * ratio
+                            channel = dbase + part * dim
+                            valid = T.max(T.cast(qlo, "int64"), -absolute0)
+                            histend = T.min(T.cast(qhi, "int64"), T.cast(Past[seq], "int64") - absolute0)
+                            if valid < histend:
+                                # One token at a time: paged history crosses pages and ring history wraps.
+                                for step in T.serial(ratio):
+                                    if step < T.cast(histend - valid, "int32"):
+                                        pos = absolute0 + valid + T.cast(step, "int64")
+                                        q = T.cast(valid, "int32") + step
+                                        cache_row = T.cast(T.floormod(pos, block_size), "int32")
+                                        if cache_mode == 2:
+                                            block_id = Table[seq]
+                                        else:
+                                            page = T.cast(pos // block_size, "int32")
+                                            block_id = Table[seq, page]
+                                        if cache_mode == 2 or block_id != 0:
+                                            T.copy(
+                                                StateIn[block_id, cache_row : cache_row + 1, channel : channel + dc],
+                                                keys[q : q + 1, :],
                                             )
-
-                    with T.SimdVF():
-                        m = T.simd.alloc_local((1,), "float32")
-                        z = T.simd.alloc_local((1,), "float32")
-                        v = T.simd.alloc_local((1,), "float32")
-                        for chunk in T.unroll(groups * dc // 64):
-                            base = chunk * 64
-                            m[0] = T.simd.vld(scores[0, base])
+                                            T.copy(
+                                                StateIn[
+                                                    block_id,
+                                                    cache_row : cache_row + 1,
+                                                    width + channel : width + channel + dc,
+                                                ],
+                                                scores[q : q + 1, :],
+                                            )
+                            current = T.max(valid, T.cast(Past[seq], "int64") - absolute0)
+                            if current < qhi:
+                                begin = T.cast(current, "int32")
+                                token = Cu[seq] + T.cast(absolute0 + current - T.cast(Past[seq], "int64"), "int32")
+                                length = qhi - begin
+                                T.copy(
+                                    Qkv[token : token + length, channel : channel + dc],
+                                    keys[begin:qhi, :],
+                                )
+                                T.copy(
+                                    Qs[token : token + length, channel : channel + dc],
+                                    scores[begin:qhi, :],
+                                )
+                                phase = begin % ratio
+                                T.copy(
+                                    Ape[phase : phase + length, channel : channel + dc],
+                                    ape[:length, :],
+                                )
+                                with T.SimdVF():
+                                    mask = T.simd.update_mask(dc)
+                                    for row in T.serial(length):
+                                        T.simd.vsts(
+                                            scores[begin + row, 0],
+                                            T.simd.vadd(
+                                                T.simd.vld(scores[begin + row, 0]),
+                                                T.simd.vld(ape[row, 0]),
+                                            ),
+                                            mask,
+                                            extent=dc,
+                                        )
+                        with T.SimdVF():
+                            m = T.simd.alloc_local((1,), "float32")
+                            z = T.simd.alloc_local((1,), "float32")
+                            v = T.simd.alloc_local((1,), "float32")
+                            m[0] = T.simd.vld(scores[0, 0])
                             for q in T.serial(1, slots):
-                                m[0] = T.simd.vmax(m[0], T.simd.vld(scores[q, base]))
+                                m[0] = T.simd.vmax(m[0], T.simd.vld(scores[q, 0]))
                             z[0] = T.simd.vdup(0.0, "float32")
                             v[0] = T.simd.vdup(0.0, "float32")
                             for q in T.serial(slots):
-                                weight = T.simd.vexp(T.simd.vsub(T.simd.vld(scores[q, base]), m[0]))
+                                weight = T.simd.vexp(T.simd.vsub(T.simd.vld(scores[q, 0]), m[0]))
                                 z[0] = T.simd.vadd(z[0], weight)
-                                v[0] = T.simd.vadd(v[0], T.simd.vmul(T.simd.vld(keys[q, base]), weight))
-                            T.simd.vsts(
-                                numerator[base],
-                                T.simd.vdiv(v[0], z[0], precision="exact"),
-                            )
-                    for g in T.serial(groups):
-                        if first + g < OutCu[ns]:
-                            T.copy(
-                                numerator[g * dc : (g + 1) * dc],
-                                Out[first + g, dbase : dbase + dc],
-                            )
+                                v[0] = T.simd.vadd(v[0], T.simd.vmul(T.simd.vld(keys[q, 0]), weight))
+                            T.simd.vsts(numerator[0], T.simd.vdiv(v[0], z[0], precision="exact"))
+                        T.copy(numerator, Out[first, dbase : dbase + dc])
 
     return pool_kernel
 
 
+def postprocess(cfg):
+    """Normalize pooled rows and the high half of the projection.
+
+    The high half is the per-token raw KV. Both paths round FP32 to BF16
+    before RMSNorm. Compressed RoPE uses the window start. Raw RoPE uses the
+    token position ``start_pos + offset``.
+    """
+    nt, capacity, dim, width, ns = cfg.tokens, cfg.capacity, cfg.dim, cfg.width, cfg.sequences
+    rope, rd, ratio = cfg.rope, cfg.rope_head_dim, cfg.ratio
+    nope, pairs, freq_len = dim - rd, rd // 2, cfg.freq_len
+    blocks = min(56, nt)
+    if not rope:
+
+        @T.prim_func
+        def norm_kernel(
+            Qkv: T.Tensor((nt, width), "float32"),
+            Cmp: T.Tensor((capacity, dim), "float32"),
+            Weight: T.Tensor((dim,), "float32"),
+            OutCu: T.Tensor((ns + 1,), "int32"),
+            Raw: T.Tensor((nt, dim), "bfloat16"),
+            Y: T.Tensor((capacity, dim), "bfloat16"),
+            eps: T.float32,
+        ):
+            with T.Kernel(blocks) as bx:
+                row = T.alloc_shared((dim,), "float32")
+                rounded = T.alloc_shared((dim,), "bfloat16")
+                acc = T.alloc_shared((1,), "float32")
+                for it in T.serial((nt + blocks - 1) // blocks):
+                    task = it * blocks + bx
+                    if task < nt:
+                        T.copy(Qkv[task, dim:], row)
+                        for i in T.serial(dim):
+                            rounded[i] = T.cast(row[i], "bfloat16")
+                            row[i] = T.cast(rounded[i], "float32")
+                        acc[0] = 0
+                        for i in T.serial(dim):
+                            acc[0] = acc[0] + row[i] * row[i]
+                        inv = T.rsqrt(acc[0] / dim + eps)
+                        for i in T.serial(dim):
+                            rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                        T.copy(rounded, Raw[task, :])
+                    if task < capacity:
+                        if task < OutCu[ns]:
+                            T.copy(Cmp[task, :], row)
+                            for i in T.serial(dim):
+                                rounded[i] = T.cast(row[i], "bfloat16")
+                                row[i] = T.cast(rounded[i], "float32")
+                            acc[0] = 0
+                            for i in T.serial(dim):
+                                acc[0] = acc[0] + row[i] * row[i]
+                            inv = T.rsqrt(acc[0] / dim + eps)
+                            for i in T.serial(dim):
+                                rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                            T.copy(rounded, Y[task, :])
+
+        return norm_kernel
+
+    @T.prim_func
+    def post_kernel(
+        Qkv: T.Tensor((nt, width), "float32"),
+        Cmp: T.Tensor((capacity, dim), "float32"),
+        Weight: T.Tensor((dim,), "float32"),
+        Cu: T.Tensor((ns + 1,), "int32"),
+        OutCu: T.Tensor((ns + 1,), "int32"),
+        Past: T.Tensor((ns,), "int32"),
+        Cos: T.Tensor((freq_len, pairs), "float32"),
+        Sin: T.Tensor((freq_len, pairs), "float32"),
+        Raw: T.Tensor((nt, dim), "bfloat16"),
+        Y: T.Tensor((capacity, dim), "bfloat16"),
+        eps: T.float32,
+    ):
+        with T.Kernel(blocks) as bx:
+            row = T.alloc_shared((dim,), "float32")
+            rounded = T.alloc_shared((dim,), "bfloat16")
+            acc = T.alloc_shared((1,), "float32")
+            for it in T.serial((nt + blocks - 1) // blocks):
+                task = it * blocks + bx
+                if task < nt:
+                    T.copy(Qkv[task, dim:], row)
+                    for i in T.serial(dim):
+                        rounded[i] = T.cast(row[i], "bfloat16")
+                        row[i] = T.cast(rounded[i], "float32")
+                    acc[0] = 0
+                    for i in T.serial(dim):
+                        acc[0] = acc[0] + row[i] * row[i]
+                    inv = T.rsqrt(acc[0] / dim + eps)
+                    for i in T.serial(dim):
+                        rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                    lo = T.alloc_var("int32")
+                    hi = T.alloc_var("int32")
+                    lo = 0
+                    hi = ns
+                    while lo < hi:
+                        mid = (lo + hi) // 2
+                        if Cu[mid + 1] <= task:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    seq = lo
+                    freq_row = Past[seq] + task - Cu[seq]
+                    for pair in T.serial(pairs):
+                        real = T.cast(rounded[nope + pair * 2], "float32")
+                        imag = T.cast(rounded[nope + pair * 2 + 1], "float32")
+                        cos = Cos[freq_row, pair]
+                        sin = Sin[freq_row, pair]
+                        rounded[nope + pair * 2] = T.cast(real * cos - imag * sin, "bfloat16")
+                        rounded[nope + pair * 2 + 1] = T.cast(real * sin + imag * cos, "bfloat16")
+                    T.copy(rounded, Raw[task, :])
+                if task < capacity:
+                    if task < OutCu[ns]:
+                        T.copy(Cmp[task, :], row)
+                        for i in T.serial(dim):
+                            rounded[i] = T.cast(row[i], "bfloat16")
+                            row[i] = T.cast(rounded[i], "float32")
+                        acc[0] = 0
+                        for i in T.serial(dim):
+                            acc[0] = acc[0] + row[i] * row[i]
+                        inv = T.rsqrt(acc[0] / dim + eps)
+                        for i in T.serial(dim):
+                            rounded[i] = T.cast(row[i] * inv * Weight[i], "bfloat16")
+                        lo = T.alloc_var("int32")
+                        hi = T.alloc_var("int32")
+                        lo = 0
+                        hi = ns
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if OutCu[mid + 1] <= task:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        seq = lo
+                        local = task - OutCu[seq]
+                        freq_row = (Past[seq] // ratio) * ratio + local * ratio
+                        for pair in T.serial(pairs):
+                            real = T.cast(rounded[nope + pair * 2], "float32")
+                            imag = T.cast(rounded[nope + pair * 2 + 1], "float32")
+                            cos = Cos[freq_row, pair]
+                            sin = Sin[freq_row, pair]
+                            rounded[nope + pair * 2] = T.cast(real * cos - imag * sin, "bfloat16")
+                            rounded[nope + pair * 2 + 1] = T.cast(real * sin + imag * cos, "bfloat16")
+                        T.copy(rounded, Y[task, :])
+
+    return post_kernel
+
+
 def programs(cfg):
     if cfg.splits == 1:
-        return {
+        kernels = {
             "projection": projection(cfg),
             "reduce_state": state_metadata_direct(cfg),
             "pool": pool_direct(cfg),
         }
-    return {
-        "projection": projection(cfg),
-        "reduce_state": reduce_state_metadata(cfg),
-        "pool": pool(cfg),
-    }
+    else:
+        kernels = {
+            "projection": projection(cfg),
+            "reduce_state": reduce_state_metadata(cfg),
+            "pool": pool(cfg),
+        }
+    if cfg.norm:
+        kernels["post"] = postprocess(cfg)
+    return kernels

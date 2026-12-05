@@ -67,8 +67,8 @@ def expected_cache(torch, case, initial, golden, cpu=None):
         # F.linear equation as official Compressor; pooling golden remains official.
         if cpu is None:
             raise ValueError("linear-cache verification requires CPU input tensors")
-        kv = torch.nn.functional.linear(cpu["x"].float(), cpu["w_kv"].float())
-        score = torch.nn.functional.linear(cpu["x"].float(), cpu["w_score"].float())
+        kv = torch.nn.functional.linear(cpu["x"].float(), cpu["wkv"].float())
+        score = torch.nn.functional.linear(cpu["x"].float(), cpu["wgate"].float())
     offset = 0
     for seq, (past, length) in enumerate(zip(case["past"], case["lengths"])):
         end = past + length
@@ -92,7 +92,7 @@ def check(torch, case, actual, golden, initial, atol, rtol, cpu=None):
     valid = int(golden["out_cu_seqlens"][-1])
     if out.dtype != torch.bfloat16 or out.ndim != 2 or out.shape[0] < valid or out.shape[1] != case["D"]:
         raise AssertionError("native wheel must return BF16 [capacity,D] compressed")
-    a, e = out[:valid].float(), golden["compressed"][:valid]
+    a, e = out[:valid].float(), golden["cmp_kv"][:valid]
     difference = (a - e).abs()
     allowed = atol + rtol * e.abs()
     if not torch.all(torch.isfinite(a) & (difference <= allowed)):
@@ -208,7 +208,7 @@ def build(torch, args, case, inputs, cpu):
     host_cache = initial_cache(torch, case, cpu)
     cache = host_cache.to(inputs["x"].device)
     table = block_table(torch, case).to(inputs["x"].device)
-    start = inputs["processed_lens"].to(torch.int32)
+    start = inputs["start_pos"]
     layout = cache_layout(case)
     latest = {}
 
@@ -216,8 +216,8 @@ def build(torch, args, case, inputs, cpu):
         op.default._schema,
         {
             "x": inputs["x"],
-            "wkv": inputs["w_kv"],
-            "wgate": inputs["w_score"],
+            "wkv": inputs["wkv"],
+            "wgate": inputs["wgate"],
             "state_cache": cache,
             "ape": inputs["ape"],
             "cmp_ratio": case["r"],
@@ -272,7 +272,7 @@ def build(torch, args, case, inputs, cpu):
         "repeat_policy": "same past/input; disjoint historical read/new write cache addresses; history preserved and accuracy rechecked",
         "not_returned": [
             "out_cu_seqlens",
-            "processed_lens_out",
+            "start_pos_out",
             "separate complete ring state outputs",
         ],
     }
@@ -296,7 +296,7 @@ def benchmark(torch, args, case, inputs, cpu, golden, folder):
         {
             "state_cache": initial,
             "state_block_table": block_table(torch, case),
-            "start_pos": cpu["processed_lens"].to(torch.int32),
+            "start_pos": cpu["start_pos"],
         },
         folder / "native_inputs.pt",
     )

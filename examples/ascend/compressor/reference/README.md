@@ -19,8 +19,8 @@ FP32 `nn.Linear` path for upstream Linear. The snapshot assigns
 `compress_ratio == 4`. Norm, RoPE, rotation and quantization
 are outside this example's contract.
 
-Packed sequence iteration, absolute ring-state conversion, output state capture,
-OutCu and processed-length metadata are explicit API adaptation, not outputs
+Packed sequence iteration, ring and paged cache addressing, output state capture,
+OutCu and start_pos metadata are explicit API adaptation, not outputs
 returned directly by the original model. Incremental history is replayed through
 the official single-token path. No model checkpoint or full-model equivalence
 is claimed; H4096/7168 and the supported head sizes are mathematical parameters
