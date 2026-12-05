@@ -666,7 +666,7 @@ def _quantize_fp32(row, scratch):
 
 
 @T.macro
-def _rms_norm_fp32(row, weight, acc, eps):
+def _rms_norm_fp32(row, weights_ub, acc, eps):
     with T.SimdVF():
         mask = T.simd.pset(32)
         total = T.simd.alloc_local((1,), "float32")
@@ -675,14 +675,15 @@ def _rms_norm_fp32(row, weight, acc, eps):
         for chunk in T.serial(chunks):
             values = T.simd.vld(row[chunk * 64])
             total[0] = T.simd.vadd(total[0], T.simd.vmul(values, values, mask), mask)
-        T.simd.vsts(acc[0], T.simd.vcadd(total[0], mask), T.simd.pset(1), dist="ONEPT_B32")
-    inv = T.rsqrt(acc[0] / row.shape[0] + eps)
-    with T.SimdVF():
-        mask = T.simd.pset(32)
-        scale = T.simd.vdup(inv, "float32")
-        for chunk in T.serial(row.shape[0] // 64):
+        T.simd.vsts(acc[0], T.simd.vcadd(total[0], mask), mask, dist="ONEPT_B32")
+        T.simd.mem_bar("VST_VLD")
+        sum_sq = T.simd.vld(acc[0], "BRC_B32")
+        mean = T.simd.vmuls(sum_sq, 1.0 / row.shape[0], mask)
+        denom = T.simd.vsqrt(T.simd.vadds(mean, eps, mask), mask, precision="vsqrt_0ulp_ftz_false")
+        scale = T.simd.vdiv(T.simd.vdup(1.0, "float32"), denom, mask, precision="exact")
+        for chunk in T.serial(chunks):
             values = T.simd.vld(row[chunk * 64])
-            weights = T.simd.vld(weight[chunk * 64])
+            weights = T.simd.vld(weights_ub[chunk * 64])
             T.simd.vsts(row[chunk * 64], T.simd.vmul(T.simd.vmul(values, scale, mask), weights, mask), mask)
 
 
@@ -722,19 +723,21 @@ def postprocess(cfg):
                 row = T.alloc_shared((dim,), "float32")
                 rounded = T.alloc_shared((dim,), "bfloat16")
                 acc = T.alloc_shared((1,), "float32")
+                weights_ub = T.alloc_shared((dim,), "float32")
+                T.copy(Weight, weights_ub)
                 for it in T.serial((nt + blocks - 1) // blocks):
                     task = it * blocks + bx
                     if task < nt:
                         T.copy(Qkv[task, dim:], row)
                         _quantize_fp32(row, rounded)
-                        _rms_norm_fp32(row, Weight, acc, eps)
+                        _rms_norm_fp32(row, weights_ub, acc, eps)
                         _store_bf16(row, rounded)
                         T.copy(rounded, Raw[task, :])
                     if task < capacity:
                         if task < OutCu[ns]:
                             T.copy(Cmp[task, :], row)
                             _quantize_fp32(row, rounded)
-                            _rms_norm_fp32(row, Weight, acc, eps)
+                            _rms_norm_fp32(row, weights_ub, acc, eps)
                             _store_bf16(row, rounded)
                             T.copy(rounded, Y[task, :])
 
@@ -758,12 +761,14 @@ def postprocess(cfg):
             row = T.alloc_shared((dim,), "float32")
             rounded = T.alloc_shared((dim,), "bfloat16")
             acc = T.alloc_shared((1,), "float32")
+            weights_ub = T.alloc_shared((dim,), "float32")
+            T.copy(Weight, weights_ub)
             for it in T.serial((nt + blocks - 1) // blocks):
                 task = it * blocks + bx
                 if task < nt:
                     T.copy(Qkv[task, dim:], row)
                     _quantize_fp32(row, rounded)
-                    _rms_norm_fp32(row, Weight, acc, eps)
+                    _rms_norm_fp32(row, weights_ub, acc, eps)
                     _quantize_fp32(row, rounded)
                     lo = T.alloc_var("int32")
                     hi = T.alloc_var("int32")
@@ -790,7 +795,7 @@ def postprocess(cfg):
                     if task < OutCu[ns]:
                         T.copy(Cmp[task, :], row)
                         _quantize_fp32(row, rounded)
-                        _rms_norm_fp32(row, Weight, acc, eps)
+                        _rms_norm_fp32(row, weights_ub, acc, eps)
                         _quantize_fp32(row, rounded)
                         lo = T.alloc_var("int32")
                         hi = T.alloc_var("int32")
