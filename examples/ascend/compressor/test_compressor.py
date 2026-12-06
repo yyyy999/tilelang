@@ -13,6 +13,7 @@ from examples.ascend.compressor.reference import (
     token_positions,
 )
 from examples.ascend.compressor.testing import INPUT_NAMES, make_inputs
+from examples.ascend.compressor.torch_reference import torch_compressor
 
 
 def test_history_completes_one_compressed_output():
@@ -430,32 +431,33 @@ def test_forward_norm_outputs(npu_device, tmp_path, t, rope_head_dim):
     case = dict(id=f"norm-{t}-{rope_head_dim}", T=t, N=1, H=4096, D=128, r=2, c=2, lengths=[t], past=[0])
     cpu, _ = make_inputs(torch, case, 42, tmp_path)
     cpu_inputs = [cpu[name] for name in INPUT_NAMES]
-    expected = official_golden(*cpu_inputs, cmp_ratio=2, coff=2, safe_capacity=True)
-    weight = torch.linspace(0.5, 1.5, case["D"])
+    weight = torch.linspace(0.5, 1.5, case["D"], dtype=torch.bfloat16)
     freqs = None
     if rope_head_dim:
         angles = torch.linspace(0.1, 1.0, t * (rope_head_dim // 2)).reshape(t, rope_head_dim // 2)
         freqs = torch.polar(torch.ones_like(angles), angles)
+    expected = torch_compressor(
+        *cpu_inputs,
+        norm_weight=weight,
+        rope=bool(rope_head_dim),
+        rope_head_dim=rope_head_dim,
+        freqs_cis=freqs,
+        round_projection_to_bf16=True,
+    )
     prepared = prepare_compressor(
         *(None if x is None else x.to(npu_device) for x in cpu_inputs),
         cmp_ratio=2,
         coff=2,
-        norm_weight=weight.to(npu_device),
+        norm_weight=weight.to(device=npu_device, dtype=torch.float32),
         rope=bool(rope_head_dim),
         rope_head_dim=rope_head_dim,
         freqs_cis=None if freqs is None else freqs.to(npu_device),
     )
     actual = prepared()
-    out_cu = expected["out_cu_seqlens"]
-    projected = cpu["x"].float() @ cpu["wkv"].float().T
-    raw = raw_kv_reference(projected, cpu["cu_seqlens"], cpu["start_pos"], weight, rope_head_dim=rope_head_dim, freqs_cis=freqs)
-    pooled = postprocess_reference(
-        expected["cmp_kv"], out_cu, cpu["start_pos"], weight, cmp_ratio=2, rope_head_dim=rope_head_dim, freqs_cis=freqs
-    )
-    valid = int(out_cu[-1])
-    torch.testing.assert_close(actual["out_cu_seqlens"].cpu(), out_cu)
-    torch.testing.assert_close(actual["raw_kv"].cpu(), raw, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(actual["cmp_normed_kv"][:valid].cpu(), pooled[:valid], rtol=1e-2, atol=1e-2)
+    compare_outputs(actual, expected, cpu_inputs, cmp_ratio=2, coff=2)
+    valid = int(expected["out_cu_seqlens"][-1])
+    torch.testing.assert_close(actual["raw_kv"].cpu(), expected["raw_kv"], rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(actual["cmp_normed_kv"][:valid].cpu(), expected["cmp_normed_kv"], rtol=1e-2, atol=1e-2)
 
 
 def test_same_addresses_metadata_and_state_continuation(npu_device, tmp_path):
@@ -581,3 +583,75 @@ def test_prepared_buffer_abi_without_device(monkeypatch, t, n, d, r, c):
     if cfg.splits != 1:
         expected += 2 * t * cfg.width * 4
     assert prepared.scratch_bytes == expected
+
+
+def test_torch_compressor_rounds_completed_projections_before_ape():
+    x = torch.tensor([[1, 1], [1, 0]], dtype=torch.bfloat16)
+    wkv = torch.tensor([[1, 2**-8], [1, 2**-8]], dtype=torch.bfloat16)
+    wgate = torch.tensor([[0, 0], [1, 2**-8]], dtype=torch.bfloat16)
+    ape = torch.tensor([[0, 2**-9], [0, -(2**-9)]], dtype=torch.bfloat16)
+    args = (x, wkv, wgate, torch.zeros(1, 4, 4), ape, torch.tensor([0], dtype=torch.int32), torch.tensor([0, 2], dtype=torch.int32))
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        fp32 = torch_compressor(*args, return_intermediates=True)
+        bf16 = torch_compressor(*args, round_projection_to_bf16=True, return_intermediates=True)
+
+    projection = torch.tensor([1 + 2**-8, 1])
+    torch.testing.assert_close(fp32["kv_projection_fp32"][:, 1], projection, rtol=0, atol=0)
+    torch.testing.assert_close(bf16["gate_projection_fp32"][:, 1], projection, rtol=0, atol=0)
+    torch.testing.assert_close(bf16["kv_for_pool"][:, 1], torch.ones(2), rtol=0, atol=0)
+    torch.testing.assert_close(bf16["score_for_pool"][:, 1], torch.tensor([1 + 2**-9, 1 - 2**-9]), rtol=0, atol=0)
+    expected_fp32 = (projection * (projection + ape[:, 1].float()).softmax(0)).sum()
+    torch.testing.assert_close(fp32["cmp_kv"][0, 0], expected_fp32)
+    torch.testing.assert_close(bf16["cmp_kv"], torch.ones(1, 1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache_mode", [RING, PAGED])
+def test_torch_compressor_matches_reference_with_history_and_postprocess(cache_mode):
+    cu = torch.tensor([0, 0, 5, 6], dtype=torch.int32)
+    past = torch.tensor([17, 3, 0], dtype=torch.int32)
+    if cache_mode == RING:
+        table = torch.tensor([0, 1, 2], dtype=torch.int32)
+    else:
+        table = torch.tensor([[0, 0], [0, 2], [3, 0]], dtype=torch.int32)
+
+    gen = torch.Generator().manual_seed(29)
+    x = torch.randint(-7, 8, (6, 16), generator=gen).to(torch.bfloat16) / 8
+    wkv = torch.randint(-15, 16, (8, 16), generator=gen).to(torch.bfloat16) / 64
+    wgate = torch.randint(-15, 16, (8, 16), generator=gen).to(torch.bfloat16) / 64
+    weight = torch.tensor([0.75, 1, 1.25, 1.5], dtype=torch.bfloat16)
+    ape = torch.randn(2, 8, generator=gen)
+    cache = torch.randn(int(table.max()) + 1, 4, 16, generator=gen)
+    angles = torch.randn(8, 1, generator=gen)
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    inputs = (x, wkv, wgate, cache, ape, table, cu, None, past)
+
+    result = torch_compressor(*inputs, norm_weight=weight, rope=True, rope_head_dim=2, freqs_cis=freqs, round_projection_to_bf16=True)
+    expected = official_golden(*inputs, cmp_ratio=2, coff=2)
+    for name, value in expected.items():
+        torch.testing.assert_close(result[name], value, rtol=1e-6, atol=1e-6)
+    cmp_normed = postprocess_reference(
+        expected["cmp_kv"], expected["out_cu_seqlens"], past, weight, cmp_ratio=2, rope_head_dim=2, freqs_cis=freqs
+    )
+    projected = x.float() @ wkv.float().T
+    raw = raw_kv_reference(projected, cu, past, weight, rope_head_dim=2, freqs_cis=freqs)
+    torch.testing.assert_close(result["cmp_normed_kv"], cmp_normed, rtol=0, atol=0)
+    torch.testing.assert_close(result["raw_kv"], raw, rtol=0, atol=0)
+
+
+def test_torch_compressor_rope_without_compressed_rows():
+    x = torch.ones(1, 8, dtype=torch.bfloat16)
+    w = torch.ones(8, 8, dtype=torch.bfloat16)
+    table = torch.tensor([0], dtype=torch.int32)
+    cu = torch.tensor([0, 1], dtype=torch.int32)
+    inputs = (x, w, w, torch.zeros(1, 4, 16), None, table, cu)
+    weight = torch.ones(4, dtype=torch.bfloat16)
+    freqs = torch.ones(1, 1, dtype=torch.complex64)
+    got = torch_compressor(*inputs, norm_weight=weight, rope=True, rope_head_dim=2, freqs_cis=freqs)
+    assert got["cmp_kv"].shape == (0, 4)
+    assert got["cmp_normed_kv"].shape == (0, 4)
+    assert got["raw_kv"].shape == (1, 4)
+    with pytest.raises(ValueError, match="does not cover"):
+        torch_compressor(
+            *inputs, start_pos=torch.tensor([1], dtype=torch.int32), norm_weight=weight, rope=True, rope_head_dim=2, freqs_cis=freqs
+        )

@@ -198,6 +198,33 @@ keeps earlier checkpoints and exits nonzero; `--continue-on-error` collects more
 cases but still reports failure. Native int32-unsupported cases are explicit
 skips, not zero-latency samples.
 
+## PyTorch precision reference
+
+Use `torch_reference.torch_compressor` with captured CPU inputs to compare the
+two projection-rounding modes. Pass BF16 `x`, `wkv`, `wgate`, and
+`norm_weight` to the reference. For identical RMSNorm weights at the
+TileLang API boundary, pass `norm_weight.float()` to TileLang. APE may be BF16
+or FP32 and is added in FP32.
+
+```python
+from examples.ascend.compressor.torch_reference import torch_compressor
+
+gold = torch_compressor(
+    x, wkv, wgate, state_cache, ape, state_block_table, cu_seqlens,
+    start_pos=start_pos, norm_weight=norm_weight_bf16,
+    round_projection_to_bf16=True, return_intermediates=True,
+)
+valid = int(gold["out_cu_seqlens"][-1])
+```
+
+First compare `cmp_kv[:valid]` before RMSNorm, then compare
+`cmp_normed_kv[:valid]` and the complete `raw_kv`. Enable `rope` and pass the
+same absolute-position frequency table on both sides to include rotation.
+`return_intermediates=True` exposes the FP32 projections and the KV and
+scores that enter pooling. The reference's default
+`round_projection_to_bf16=False` retains FP32 projection values before APE
+and pooling. The BF16 projection branch uses `True`.
+
 ## Evidence and limitations
 
 r4 and r128 specialized kernels are not in this tree. Earlier H7168 r4 sweep numbers
