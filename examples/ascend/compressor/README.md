@@ -1,8 +1,10 @@
 # Compressor forward on Ascend
 
 Stateful learned KV compression for Ascend 950 (`dav-3510`). The example computes
-two BF16 projections with FP32 accumulation, adds positional scores, applies
-stable softmax pooling, and returns FP32 compressed tokens plus the updated state cache.
+two BF16 projections with FP32 accumulation. Each completed projection is
+rounded to BF16 (round to nearest, ties to even) and widened back to FP32
+before adding positional scores, pooling, or updating the state cache.
+The pooled output and updated state cache are FP32.
 An optional postprocessing kernel applies RMSNorm and tail RoPE.
 
 | File | Purpose |
@@ -91,13 +93,15 @@ call.
 
 ## Implementation
 
-Projection uses 128-token tiles and shape-dependent split-K. Reduction and pooling
-use one output row per task and a 64-wide channel tile.
+Projection uses 128-token tiles and shape-dependent split-K. All partials
+are summed in FP32 before rounding the final projection. The conversions run
+in SIMD registers and projection scratch stays FP32. Pooling uses one output
+row per task and a 64-wide channel tile.
 
 When split-K is one, pooling consumes projection storage directly. The middle
 kernel only produces retained state and metadata, avoiding the full Q allocation
-and P-to-Q copy. New scores receive APE during pooling; historical scores do not
-receive it twice. This still uses three sequential kernel launches and does not
+and P-to-Q copy. The state and pooling kernels both round new projections on this path.
+New scores receive APE after rounding. Historical state is read as FP32. This still uses three sequential kernel launches and does not
 provide a mixed Cube/Vector producer-consumer pipeline.
 
 ## Run

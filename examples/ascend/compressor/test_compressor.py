@@ -61,8 +61,8 @@ def test_r2_overlap_windows_match_explicit_formula():
     inputs = (x, w_kv, w_score, cache, ape, plan.table, cu, None, past)
     result = official_golden(*inputs, cmp_ratio=r, coff=c, safe_capacity=True)
 
-    kv = torch.nn.functional.linear(x.float(), w_kv.float())
-    score = torch.nn.functional.linear(x.float(), w_score.float()) + ape.repeat(2, 1)
+    kv = torch.nn.functional.linear(x.float(), w_kv.float()).to(torch.bfloat16).float()
+    score = torch.nn.functional.linear(x.float(), w_score.float()).to(torch.bfloat16).float() + ape.repeat(2, 1)
     low, high = kv[:, :d], kv[:, d:]
     slow, shigh = score[:, :d], score[:, d:]
     masked = torch.full((r, d), -torch.inf)
@@ -213,8 +213,8 @@ def test_ring_and_paged_address_history_and_new_tokens():
     valid = int(ring["out_cu_seqlens"][-1])
     assert valid == int(paged["out_cu_seqlens"][-1])
     torch.testing.assert_close(ring["cmp_kv"][:valid], paged["cmp_kv"][:valid])
-    kv = torch.nn.functional.linear(x.float(), w_kv.float())
-    score = torch.nn.functional.linear(x.float(), w_score.float())
+    kv = torch.nn.functional.linear(x.float(), w_kv.float()).to(torch.bfloat16).float()
+    score = torch.nn.functional.linear(x.float(), w_score.float()).to(torch.bfloat16).float()
     for offset, pos in enumerate(range(past, past + length)):
         scored = score[offset] + ape[pos % r]
         row = pos % 8

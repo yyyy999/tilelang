@@ -80,6 +80,11 @@ class Config:
         return min(56, self.capacity * (self.dim // 64))
 
 
+def _round_projection(values):
+    """Round a completed projection to BF16 and widen it for FP32 consumers."""
+    return T.simd.vcvt(T.simd.vcvt(values, "bfloat16", round="ROUND_R"), "float32")
+
+
 def projection(cfg):
     nt, h, width, splits = cfg.tokens, cfg.hidden, cfg.width, cfg.splits
     bm, bn, bk = 128, 128, 256
@@ -228,10 +233,11 @@ def reduce_state_metadata(cfg):
                         with T.SimdVF():
                             for chunk in T.unroll(2):
                                 offset = chunk * 64
+                                T.simd.vsts(ak[row, offset], _round_projection(T.simd.vld(ak[row, offset])))
                                 T.simd.vsts(
                                     ass[row, offset],
                                     T.simd.vadd(
-                                        T.simd.vld(ass[row, offset]),
+                                        _round_projection(T.simd.vld(ass[row, offset])),
                                         T.simd.vld(ape[offset]),
                                     ),
                                 )
@@ -492,9 +498,10 @@ def state_metadata_direct(cfg):
                                 with T.SimdVF():
                                     for chunk in T.unroll(2):
                                         off = chunk * 64
+                                        T.simd.vsts(key[off], _round_projection(T.simd.vld(key[off])))
                                         T.simd.vsts(
                                             score[off],
-                                            T.simd.vadd(T.simd.vld(score[off]), T.simd.vld(ape[off])),
+                                            T.simd.vadd(_round_projection(T.simd.vld(score[off])), T.simd.vld(ape[off])),
                                         )
                             else:
                                 T.copy(StateIn[block_id, local, channel : channel + 128], key)
@@ -624,9 +631,15 @@ def pool_direct(cfg):
                                     mask = T.simd.update_mask(dc)
                                     for row in T.serial(length):
                                         T.simd.vsts(
+                                            keys[begin + row, 0],
+                                            _round_projection(T.simd.vld(keys[begin + row, 0])),
+                                            mask,
+                                            extent=dc,
+                                        )
+                                        T.simd.vsts(
                                             scores[begin + row, 0],
                                             T.simd.vadd(
-                                                T.simd.vld(scores[begin + row, 0]),
+                                                _round_projection(T.simd.vld(scores[begin + row, 0])),
                                                 T.simd.vld(ape[row, 0]),
                                             ),
                                             mask,

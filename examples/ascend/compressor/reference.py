@@ -1,4 +1,4 @@
-"""Execute official DeepSeek Compressor up to its FP32 pooling boundary.
+"""Use DeepSeek Compressor pooling with the BF16 projection rounding used by this variant.
 
 Only the forward tail starting at self.norm(kv.to(dtype)) is removed by AST.
 Packed boundaries and physical cache addressing are explicit API adaptation.
@@ -136,8 +136,17 @@ def official_golden(
     model.ape.copy_(ape)
     model.kv_cache = torch.empty(0)  # Only the original forward assertion reads this before the cut.
     captured_kv, captured_score = [], []
-    h1 = model.wkv.register_forward_hook(lambda module, args, out: captured_kv.append(out.detach().clone()))
-    h2 = model.wgate.register_forward_hook(lambda module, args, out: captured_score.append(out.detach().clone()))
+
+    def round_projection(captured):
+        def hook(_module, _args, out):
+            rounded = out.to(torch.bfloat16).float()
+            captured.append(rounded.clone())
+            return rounded
+
+        return hook
+
+    h1 = model.wkv.register_forward_hook(round_projection(captured_kv))
+    h2 = model.wgate.register_forward_hook(round_projection(captured_score))
     for seq in range(N):
         lo, hi = int(cu_seqlens[seq]), int(cu_seqlens[seq + 1])
         past = int(start_pos[seq])
@@ -171,7 +180,7 @@ def official_golden(
             pooled = torch.cat(pooled)
             assert len(pooled) == int(counts[seq])
             compressed[int(out_cu[seq]) : int(out_cu[seq + 1])].copy_(pooled)
-        # Official linear hooks expose new token projections before any score += APE.
+        # Save the rounded projections before the model adds APE to the score.
         projected = torch.cat(captured_kv, dim=1)[0]
         scores = torch.cat(captured_score, dim=1)[0]
         for offset in range(length):

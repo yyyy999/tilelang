@@ -11,9 +11,9 @@ unaltered class fragment, whose dependencies belong to the upstream module,
 from being treated as a standalone importable Python module.
 
 `../reference.py` verifies the digest and uses AST to return FP32 pooled KV
-immediately before `self.norm(kv.to(dtype))`. It preserves the original projection,
-overlap transform, pooling and state logic, substituting the nonquantized
-FP32 `nn.Linear` path for upstream Linear. The snapshot assigns
+immediately before `self.norm(kv.to(dtype))`. This variant uses FP32 `nn.Linear`
+and rounds both projection outputs through BF16 before applying the original
+overlap transform, pooling and state logic. The snapshot assigns
 `overlap = compress_ratio == 4`. After the digest check, the loader adds an
 `overlap` argument so r=2 can use that same transform; the default remains
 `compress_ratio == 4`. Norm, RoPE, rotation and quantization
