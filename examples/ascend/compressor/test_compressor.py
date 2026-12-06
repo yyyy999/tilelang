@@ -4,7 +4,14 @@ import torch
 import pytest
 
 from examples.ascend.compressor.cache import PAGED, RING, locate, plan_cache
-from examples.ascend.compressor.reference import compare_outputs, official_golden, postprocess_reference, raw_kv_reference, rope_positions, token_positions
+from examples.ascend.compressor.reference import (
+    compare_outputs,
+    official_golden,
+    postprocess_reference,
+    raw_kv_reference,
+    rope_positions,
+    token_positions,
+)
 from examples.ascend.compressor.testing import INPUT_NAMES, make_inputs
 
 
@@ -303,6 +310,31 @@ def test_postprocess_norm_then_optional_rope():
     assert token_positions(cu, raw_start) == [1, 2, 3]
 
 
+def test_postprocess_rope_with_no_compressed_rows():
+    pooled = torch.empty(1, 4)
+    out_cu = torch.tensor([0, 0], dtype=torch.int32)
+    start_pos = torch.tensor([0], dtype=torch.int32)
+    freqs = torch.ones(1, 1, dtype=torch.complex64)
+    result = postprocess_reference(pooled, out_cu, start_pos, torch.ones(4), cmp_ratio=2, rope_head_dim=2, freqs_cis=freqs)
+    assert result.shape == pooled.shape
+    assert result.dtype == torch.bfloat16
+
+
+def test_postprocess_rope_emits_bounds_checks_without_device():
+    import tilelang
+
+    if tilelang.tvm.get_global_func("target.build.tilelang_ascend_without_compile", allow_missing=True) is None:
+        pytest.skip("Ascend code generator required")
+    from examples.ascend.compressor.kernel import Config, postprocess
+
+    cfg = Config(3, 1, 4096, 128, 2, 2, norm=True, rope=True, rope_head_dim=64, freq_len=3)
+    target = tilelang.tvm.target.Target({"kind": "ascend", "arch": "dav-3510"})
+    with target:
+        source = tilelang.lower(postprocess(cfg), target=target, enable_device_compile=False).kernel_source
+    assert source.count("device_assert_with_msg(") == 2
+    assert "Compressor freqs_cis does not cover the RoPE position" in source
+
+
 def test_omitted_ape_and_start_pos_match_explicit_zeros():
     r, c, h, d = 2, 2, 8, 4
     width = c * d
@@ -381,6 +413,41 @@ def test_forward_packed_direct_and_tails(npu_device, tmp_path, t, n, d, r, c):
             assert cpu[name] is None
         else:
             assert torch.equal(value.cpu().view(torch.uint8), cpu[name].view(torch.uint8))
+
+
+@pytest.mark.parametrize("t,rope_head_dim", [(3, 0), (1, 64), (3, 64)])
+def test_forward_norm_outputs(npu_device, tmp_path, t, rope_head_dim):
+    from examples.ascend.compressor.fwd import prepare_compressor
+
+    case = dict(id=f"norm-{t}-{rope_head_dim}", T=t, N=1, H=4096, D=128, r=2, c=2, lengths=[t], past=[0])
+    cpu, _ = make_inputs(torch, case, 42, tmp_path)
+    cpu_inputs = [cpu[name] for name in INPUT_NAMES]
+    expected = official_golden(*cpu_inputs, cmp_ratio=2, coff=2, safe_capacity=True)
+    weight = torch.linspace(0.5, 1.5, case["D"])
+    freqs = None
+    if rope_head_dim:
+        angles = torch.linspace(0.1, 1.0, t * (rope_head_dim // 2)).reshape(t, rope_head_dim // 2)
+        freqs = torch.polar(torch.ones_like(angles), angles)
+    prepared = prepare_compressor(
+        *(None if x is None else x.to(npu_device) for x in cpu_inputs),
+        cmp_ratio=2,
+        coff=2,
+        norm_weight=weight.to(npu_device),
+        rope=bool(rope_head_dim),
+        rope_head_dim=rope_head_dim,
+        freqs_cis=None if freqs is None else freqs.to(npu_device),
+    )
+    actual = prepared()
+    out_cu = expected["out_cu_seqlens"]
+    projected = cpu["x"].float() @ cpu["wkv"].float().T
+    raw = raw_kv_reference(projected, cpu["cu_seqlens"], cpu["start_pos"], weight, rope_head_dim=rope_head_dim, freqs_cis=freqs)
+    pooled = postprocess_reference(
+        expected["cmp_kv"], out_cu, cpu["start_pos"], weight, cmp_ratio=2, rope_head_dim=rope_head_dim, freqs_cis=freqs
+    )
+    valid = int(out_cu[-1])
+    torch.testing.assert_close(actual["out_cu_seqlens"].cpu(), out_cu)
+    torch.testing.assert_close(actual["raw_kv"].cpu(), raw, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(actual["cmp_normed_kv"][:valid].cpu(), pooled[:valid], rtol=1e-2, atol=1e-2)
 
 
 def test_same_addresses_metadata_and_state_continuation(npu_device, tmp_path):

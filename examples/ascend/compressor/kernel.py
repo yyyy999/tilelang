@@ -10,6 +10,7 @@ cache_mode 1 addresses a paged table, where block id 0 is the skip sentinel.
 from dataclasses import dataclass
 
 import tilelang.ascend.language as T
+from tvm.ir import Op
 
 
 @dataclass(frozen=True)
@@ -696,6 +697,23 @@ def _store_bf16(row, dst):
             T.simd.vsts(dst[chunk * 64], T.simd.vcvt(values, "bfloat16"), mask, dist="PK_B32")
 
 
+@T.macro
+def _rotate_tail(row, cos_table, sin_table, position):
+    pairs = cos_table.shape[1]
+    offset = row.shape[0] - 2 * pairs
+    if position >= 0 and position < cos_table.shape[0]:
+        for pair in T.serial(pairs):
+            real = row[offset + pair * 2]
+            imag = row[offset + pair * 2 + 1]
+            cos = cos_table[position, pair]
+            sin = sin_table[position, pair]
+            row[offset + pair * 2] = real * cos - imag * sin
+            row[offset + pair * 2 + 1] = real * sin + imag * cos
+    else:
+        # Emit the bounds check even when compiling on a host without an NPU.
+        T.call_intrin("void", Op.get("tl.device_assert_with_msg"), T.bool(False), "Compressor freqs_cis does not cover the RoPE position")
+
+
 def postprocess(cfg):
     """Normalize pooled rows and the high half of the projection.
 
@@ -705,7 +723,7 @@ def postprocess(cfg):
     """
     nt, capacity, dim, width, ns = cfg.tokens, cfg.capacity, cfg.dim, cfg.width, cfg.sequences
     rope, rd, ratio = cfg.rope, cfg.rope_head_dim, cfg.ratio
-    nope, pairs, freq_len = dim - rd, rd // 2, cfg.freq_len
+    pairs, freq_len = rd // 2, cfg.freq_len
     blocks = min(56, nt)
     if not rope:
 
@@ -781,14 +799,8 @@ def postprocess(cfg):
                         else:
                             hi = mid
                     seq = lo
-                    freq_row = Past[seq] + task - Cu[seq]
-                    for pair in T.serial(pairs):
-                        real = row[nope + pair * 2]
-                        imag = row[nope + pair * 2 + 1]
-                        cos = Cos[freq_row, pair]
-                        sin = Sin[freq_row, pair]
-                        row[nope + pair * 2] = real * cos - imag * sin
-                        row[nope + pair * 2 + 1] = real * sin + imag * cos
+                    freq_row = T.cast(Past[seq], "int64") + T.cast(task - Cu[seq], "int64")
+                    _rotate_tail(row, Cos, Sin, freq_row)
                     _store_bf16(row, rounded)
                     T.copy(rounded, Raw[task, :])
                 if task < capacity:
@@ -809,14 +821,8 @@ def postprocess(cfg):
                                 hi = mid
                         seq = lo
                         local = task - OutCu[seq]
-                        freq_row = (Past[seq] // ratio) * ratio + local * ratio
-                        for pair in T.serial(pairs):
-                            real = row[nope + pair * 2]
-                            imag = row[nope + pair * 2 + 1]
-                            cos = Cos[freq_row, pair]
-                            sin = Sin[freq_row, pair]
-                            row[nope + pair * 2] = real * cos - imag * sin
-                            row[nope + pair * 2 + 1] = real * sin + imag * cos
+                        freq_row = (T.cast(Past[seq], "int64") // ratio + T.cast(local, "int64")) * ratio
+                        _rotate_tail(row, Cos, Sin, freq_row)
                         _store_bf16(row, rounded)
                         T.copy(rounded, Y[task, :])
 

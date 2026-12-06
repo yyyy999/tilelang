@@ -219,7 +219,7 @@ def _normalize_rows(values, norm_weight, norm_eps, rope_head_dim, freqs_cis, pos
     if rope_head_dim:
         if freqs_cis is None:
             raise ValueError("rope requires freqs_cis")
-        tail = normalized[:, -rope_head_dim:].float().reshape(values.shape[0], -1, 2)
+        tail = normalized[:, -rope_head_dim:].float().reshape(values.shape[0], rope_head_dim // 2, 2)
         freq = freqs_cis[positions]
         rotated = torch.view_as_real(torch.view_as_complex(tail.contiguous()) * freq).reshape(values.shape[0], rope_head_dim)
         normalized = normalized.clone()

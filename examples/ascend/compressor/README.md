@@ -3,7 +3,7 @@
 Stateful learned KV compression for Ascend 950 (`dav-3510`). The example computes
 two BF16 projections with FP32 accumulation, adds positional scores, applies
 stable softmax pooling, and returns FP32 compressed tokens plus the updated state cache.
-It stops before RMSNorm, RoPE, rotation, and quantization.
+An optional postprocessing kernel applies RMSNorm and tail RoPE.
 
 | File | Purpose |
 | --- | --- |
@@ -63,8 +63,10 @@ off. With `rope=True`, the kernel rotates only the last `rope_head_dim` values.
 A compressed output `i` reads frequency row
 `(start_pos // cmp_ratio) * cmp_ratio + i * cmp_ratio`. A raw token reads its
 own position, `start_pos + offset`. Both use complex `freqs_cis` shaped
-`[positions, rope_head_dim / 2]`. Hadamard and quantization stay outside this
-kernel.
+`[positions, rope_head_dim / 2]`. The table must cover every requested position
+on each call, including calls that reuse prepared buffers. The kernel raises a
+device assertion for an out-of-range position. Hadamard and quantization stay
+outside this kernel.
 The official operator returns BF16 `cmp_kv` and updates `state_cache` in place;
 this example keeps a separate output cache because pooling reads the input
 snapshot. Metadata is int32.
