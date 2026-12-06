@@ -401,6 +401,14 @@ def test_forward_packed_direct_and_tails(npu_device, tmp_path, t, n, d, r, c):
     lengths = [t] if n == 1 else ([0, 5, 12] if n == 3 else [t // 4 - 1, 1, t // 4, t - t // 2])
     case = dict(id=f"regression-{t}-{d}-{r}", T=t, N=n, H=7168, D=d, r=r, c=c, lengths=lengths, past=[r - 1] * n)
     cpu, _ = make_inputs(torch, case, 42, tmp_path)
+    # Bounded integer operands with a power-of-two scale keep every FP32
+    # partial sum exact (H * 8 * 16 < 2**24). The completed projections still
+    # require BF16 rounding, independently of the GEMM accumulation order.
+    generator = torch.Generator().manual_seed(42)
+    cpu["x"] = torch.randint(-8, 9, cpu["x"].shape, dtype=torch.int16, generator=generator).to(torch.bfloat16)
+    for name in ("wkv", "wgate"):
+        values = torch.randint(-16, 17, cpu[name].shape, dtype=torch.int16, generator=generator)
+        cpu[name] = values.to(torch.bfloat16) * (2.0**-12)
     expected = official_golden(*(cpu[name] for name in INPUT_NAMES), cmp_ratio=r, coff=c, safe_capacity=True)
     inputs = [None if cpu[name] is None else cpu[name].to(npu_device) for name in INPUT_NAMES]
     prepared = prepare_compressor(*inputs, cmp_ratio=r, coff=c, cache_mode=case["cache_mode"])

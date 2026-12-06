@@ -258,9 +258,8 @@ OUTPUTS = ("cmp_kv", "out_cu_seqlens", "state_cache_out", "start_pos_out")
 
 
 def _within_tolerance(actual, expected):
-    return torch.all(
-        (torch.isfinite(actual) & torch.isfinite(expected) & ((actual - expected).abs() <= 1e-3 + 1e-3 * expected.abs()))
-        | ((actual == expected) & ~torch.isnan(actual))
+    return (torch.isfinite(actual) & torch.isfinite(expected) & ((actual - expected).abs() <= 1e-3 + 1e-3 * expected.abs())) | (
+        (actual == expected) & ~torch.isnan(actual)
     )
 
 
@@ -283,8 +282,14 @@ def compare_outputs(actual, expected, inputs, *, cmp_ratio, coff):
         if not a.is_floating_point():
             if not torch.equal(a, e):
                 raise AssertionError(f"{name}: integer mismatch")
-        elif not _within_tolerance(a, e):
-            raise AssertionError(f"{name}: FP32 element tolerance or finiteness violation")
+        else:
+            within = _within_tolerance(a, e)
+            if not within.all():
+                row, channel = (~within).nonzero()[0].tolist()
+                raise AssertionError(
+                    f"{name}: FP32 element tolerance or finiteness violation at row {row}, channel {channel}"
+                    f" (actual {a[row, channel].item()}, expected {e[row, channel].item()})"
+                )
     cache = inputs[3].detach().cpu()
     table = inputs[5].detach().cpu()
     got = actual["state_cache_out"].detach().cpu()
@@ -300,7 +305,7 @@ def compare_outputs(actual, expected, inputs, *, cmp_ratio, coff):
         length = int(cu[seq + 1] - cu[seq])
         start = int(past[seq])
         written = position_written(cache_mode, block_size, start, start + length, row, page)
-        if not _within_tolerance(got[block, row], want[block, row]):
+        if not _within_tolerance(got[block, row], want[block, row]).all():
             raise AssertionError("state_cache_out: FP32 element tolerance or finiteness violation")
         if not written and not torch.equal(got[block, row].view(torch.int32), cache[block, row].view(torch.int32)):
             raise AssertionError("state_cache_out: preserved row is not bitwise equal")
